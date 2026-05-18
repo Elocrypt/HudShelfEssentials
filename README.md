@@ -1,0 +1,129 @@
+<div align="center">
+
+# Hud Shelf: Essentials
+
+**Makes Vintage Story's vanilla HUDs draggable through [HudShelf](https://github.com/Elocrypt/HudShelf).**
+
+</div>
+
+Hud Shelf: Essentials is the first-party bridge that wires the seven
+built-in vanilla HUD elements — hotbar, health/oxygen/saturation bars,
+block info, temporal stability gear, coordinates, minimap, and chat —
+into the HudShelf drag-to-position ecosystem. Drag any of them
+anywhere; positions persist across sessions.
+
+<div align="center">
+
+[![CI](https://github.com/Elocrypt/HudShelfEssentials/actions/workflows/ci.yml/badge.svg)](https://github.com/Elocrypt/HudShelfEssentials/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Elocrypt/HudShelfEssentials?include_prereleases)](https://github.com/Elocrypt/HudShelfEssentials/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![VS 1.22.0](https://img.shields.io/badge/Vintage%20Story-1.22.0-purple)](https://www.vintagestory.at/)
+
+</div>
+
+---
+
+> **Status: pre-1.0.** Behaviour may shift between minor versions while
+> the HudShelf library itself is still pre-1.0. See `CHANGELOG.md` for
+> what changes between releases.
+
+## What Hud Shelf: Essentials does
+
+- Harmony-patches seven vanilla HUD classes to intercept their compose
+  and render paths.
+- Registers each element with HudShelf, supplying vanilla pixel
+  positions as defaults so a fresh user sees the exact vanilla layout.
+- Redirects `ElementBounds` positioning to respect HudShelf's saved
+  anchors and offsets.
+- Ships independent registration for each statbar (health, oxygen,
+  saturation) so all three can be dragged to separate locations.
+- Renders a replacement hover tooltip for the temporal stability gear
+  (the vanilla tooltip stops working once the gear floats free of the
+  hotbar dialog rect).
+- Defeats vanilla's 250ms auto-stacking clobber on the coordinates HUD
+  so it stays where you put it.
+
+## What Hud Shelf: Essentials does not do
+
+- It does not rewrite any vanilla HUD logic. It intercepts and
+  redirects; vanilla rendering and update code runs unchanged.
+- It does not resize HUDs — positioning and snapping only.
+- It does not affect HUDs from other mods. Those register through
+  HudShelf's own API.
+- It does not run on the server.
+- It does not crash or alter the game if HudShelf is absent — patches
+  disable cleanly and vanilla behaviour is unchanged.
+
+## End-user usage
+
+Press <kbd>Ctrl</kbd>+<kbd>F8</kbd> (or your rebound key) to enter
+HudShelf edit mode. Registered HUDs get a draggable outline. Drag any
+outline to reposition; release to snap to the nearest anchor zone.
+Press the hotkey again to exit.
+
+Positions persist across sessions in
+`ModConfig/hudshelf/positions.json`.
+
+### Minimap note
+
+The vanilla <kbd>F6</kbd>+<kbd>Shift</kbd> hotkey cycles the minimap
+through four screen corners. Once the minimap is registered with
+HudShelf, the cycle hotkey is overridden — the patch re-applies the
+stored position whenever the minimap re-opens. Use edit mode to
+reposition the minimap instead. The override is logged once on first
+registration.
+
+## Compatibility
+
+<!-- COMPATIBILITY (hand-maintained - do not auto-overwrite) -->
+- Vintage Story 1.22.*
+- [HudShelf](https://mods.vintagestory.at/hudshelf) — required
+- Client-side only
+<!-- /COMPATIBILITY -->
+
+### Tested with
+
+The following mods were installed concurrently during development
+without conflict: HudClock, AltMapIconRendererContinued,
+MobsRadar,
+HydrateOrDiedrate.
+
+## Building from source
+
+1. Set the `VINTAGE_STORY` environment variable to your VS install dir
+   (the directory containing `VintagestoryAPI.dll`):
+   - Windows: `%APPDATA%\Vintagestory`
+   - Linux: `~/.local/share/Vintagestory`
+2. Close Vintage Story (it locks PDBs while running).
+3. `dotnet build -c Release` from the repo root.
+4. The output zip is produced by `package.ps1` (also runs as part of
+   the release workflow).
+
+## Troubleshooting
+
+**Nothing drags.** Confirm HudShelf is installed. The client log will
+show `HudShelfEssentials 0.2.0 starting` followed by either
+`Active. Draggable elements: …` (working) or
+`HudShelf library not detected` (HudShelf missing or failed to load).
+
+**One HUD won't drag.** Its patch failed at startup. Search the client
+log (`VintagestoryData/Logs/client-main.txt`) for:
+```
+[HudShelfEssentials] Patch '<name>' failed:
+```
+Each patch is isolated — a failure in one doesn't affect the others.
+Please report with the full log if the failure follows a VS update.
+
+**Positions look wrong after upgrading from a pre-release build.**
+During development the hotbar key changed from `:hotbar` to
+`:hotbar.v2` (to align the outline with visible content). The old key
+is orphaned and harmless; remove any `hudshelfessentials:hotbar`
+entry (without `.v2`) from `ModConfig/hudshelf/positions.json` to
+clean it up.
+
+## Credits
+
+<!-- CREDITS (hand-maintained - do not auto-overwrite) -->
+Written by [Elocrypt](https://mods.vintagestory.at/show/user/341F988399701B22FFDA).
+MIT licensed; see `LICENSE`.
+<!-- /CREDITS -->

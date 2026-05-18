@@ -1,0 +1,15 @@
+{
+  "type": "code",
+  "modid": "hudshelfessentials",
+  "name": "Hud Shelf: Essentials",
+  "authors": ["Elocrypt"],
+  "description": "Makes Vintage Story's vanilla HUD elements draggable through HUD Shelf: hotbar, health/oxygen/saturation bars, block & entity info, temporal stability gear, coordinates, minimap, and chat. Positions persist across sessions.",
+  "version": "0.2.0",
+  "side": "Client",
+  "requiredOnClient": true,
+  "requiredOnServer": false,
+  "dependencies": {
+    "game": "1.22.0",
+    "hudshelf": ""
+  }
+}

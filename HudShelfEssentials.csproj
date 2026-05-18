@@ -1,0 +1,76 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>12</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>HudShelfEssentials</AssemblyName>
+    <RootNamespace>HudShelf.Essentials</RootNamespace>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <!-- VintageStoryDir is already resolved by Directory.Build.props (env var → platform fallback).
+       Only set it here if the props file didn't run (e.g., opened as a standalone project). -->
+  <PropertyGroup>
+    <VintageStoryDir Condition="'$(VintageStoryDir)' == '' AND '$(VINTAGE_STORY)' != ''">$(VINTAGE_STORY)</VintageStoryDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Public API surface — HudElement, GuiDialog, ElementBounds all live here. -->
+    <Reference Include="VintagestoryAPI">
+      <HintPath>$(VintageStoryDir)/VintagestoryAPI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <!-- VintagestoryLib — needed so Harmony can patch internal types at runtime.
+         We do NOT use any types from here at compile time (all resolution is via
+         AppDomain reflection in HotbarPatches.ResolveHotbarType). -->
+    <Reference Include="VintagestoryLib">
+      <HintPath>$(VintageStoryDir)/VintagestoryLib.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(VintageStoryDir)/Lib/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+	<Reference Include="Cairo">
+      <HintPath>$(VintageStoryDir)/Lib/cairo-sharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <!-- HudShelf is a soft dependency: we reach into it via reflection through ShelfBridge.
+         No direct assembly reference so we don't crash if it's missing. -->
+    <!-- VSEssentials and VSSurvivalMod intentionally omitted: all patching targets are
+         resolved at runtime, so we need no compile-time reference to game-content DLLs. -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="modinfo.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="resources/**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- Reference decompiles MUST NOT be compiled.
+       =================================================
+       Decompiles of VS internals (e.g. GuiElementStatbar from VintagestoryAPI,
+       or HudStatbar / HudHotbar / HudElementBlockAndEntityInfo from
+       VintagestoryLib's NoObf namespace) are kept in-tree for navigation only.
+       If they get compiled, they conflict with the real types imported from
+       the referenced DLLs — the compiler emits CS0436 and silently picks the
+       LOCAL copy, which means typeof(...) in our patches resolves to a type
+       that isn't the one the game actually uses. Harmony patches won't fire,
+       and typed __instance parameters in prefixes break at invoke time.
+
+       Convention:
+       - Keep decompiles in the `reference\` subfolder. Anything under it is
+         excluded by the wildcard below — drop new files in and they're inert.
+       - Files placed in the project root that happen to be decompiles must be
+         excluded individually until they're moved (additions below). -->
+  <ItemGroup>
+    <Compile Remove="reference\**\*.cs" />
+    <Compile Remove="GuiElementStatbar.cs" />
+    <Compile Remove="HudStatbar.cs" />
+    <Compile Remove="HudHotbar.cs" />
+    <Compile Remove="HudElementBlockAndEntityInfo.cs" />
+  </ItemGroup>
+
+</Project>
