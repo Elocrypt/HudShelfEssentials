@@ -49,6 +49,12 @@
     <None Include="resources/**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Remove="reference\**" />
+    <EmbeddedResource Remove="reference\**" />
+    <None Remove="reference\**" />
+  </ItemGroup>
+
   <!-- Reference decompiles MUST NOT be compiled.
        =================================================
        Decompiles of VS internals (e.g. GuiElementStatbar from VintagestoryAPI,
@@ -66,7 +72,6 @@
        - Files placed in the project root that happen to be decompiles must be
          excluded individually until they're moved (additions below). -->
   <ItemGroup>
-    <Compile Remove="reference\**\*.cs" />
     <Compile Remove="GuiElementStatbar.cs" />
     <Compile Remove="HudStatbar.cs" />
     <Compile Remove="HudHotbar.cs" />
