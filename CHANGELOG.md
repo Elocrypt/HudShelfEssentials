@@ -11,6 +11,43 @@ saved position keys; those are called out below when they happen.
 
 (Nothing parked.)
 
+## [0.3.0] — 2026/05/20
+
+Adds compatibility with [HudUI](https://mods.vintagestory.at/hudui) and
+its underlying [libGUI](https://mods.vintagestory.at/libgui) framework.
+All vanilla patches from 0.2.0 remain unchanged; HudUI users get the
+same drag-and-persist behaviour through a separate code path that targets
+libGUI dialogs directly.
+
+### Added
+- **HudUI compatibility.** When the `hudui` mod is loaded, HudShelf:
+  Essentials detects it at startup and bridges HudUI's own dialogs
+  instead of patching the vanilla types that HudUI replaces.
+  - `HudHotbar` (hotbar + health/saturation/oxygen/stability edge bars
+    as a cluster) is draggable via a Postfix on `HudHotbar.SetWindowPos`.
+  - `HudBlockInfo` (block and entity info panel) is draggable via a
+    Postfix on `HudBlockInfo.UpdateScreenPos`.
+  - `HudWorldInteractionHelp` is intentionally not bridged — its
+    position is derived from a projected 3D world point and dragging it
+    would detach it from the in-world reference immediately.
+  - The vanilla `HotbarPatches`, `StatbarPatches`, and `BlockInfoPatches`
+    are skipped entirely when HudUI is active to avoid conflicts.
+- **`HudUIBridge`** reflection shim resolves `Gui.GuiBase`,
+  `HudUI.HudHotbar`, and `HudUI.HudBlockInfo` at runtime with no
+  compile-time dependency on either mod. Falls back to vanilla patches
+  if type resolution fails.
+- **`HudUIHotbarPatches`** and **`HudUIBlockInfoPatches`** follow the
+  same per-patch error isolation pattern as the vanilla patches.
+
+### Notes
+- The edge bars (health, saturation, oxygen, temporal stability) move
+  with the hotbar as a single cluster when HudUI is loaded. HudUI
+  renders all of them inside one `GuiBase` window, so per-bar
+  positioning is not currently possible. A feature request has been
+  filed with the HudUI author.
+- `modinfo.json` gains no new dependencies — HudUI compat is opt-in
+  via runtime detection only.
+
 ## [0.2.0] — 2026/05/18
 
 Initial public release. Wires seven vanilla HUD elements into the
