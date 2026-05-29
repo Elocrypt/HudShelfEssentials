@@ -18,7 +18,7 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
     private const string HarmonyId = "hudshelfessentials.harmony";
 
     /// <summary>Build identifier — bump on every handoff so logs identify the build.</summary>
-    private const string BuildTag = "v0.4.0";
+    private const string BuildTag = "v0.4.1";
 
     private Harmony?     _harmony;
     private ShelfBridge? _bridge;
@@ -89,7 +89,7 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         if (config.PersistDialogPositions)
         {
             _dialogStore = new DialogPositionStore(capi);
-            DialogPositionPatches.Configure(_dialogStore, config.CascadeWrapDirection);
+            DialogPositionPatches.Configure(_dialogStore, capi, config.CascadeWrapDirection);
             PatchLogger.Info(
                 $"Config: PersistDialogPositions=true — moveable dialogs will remember their positions. " +
                 $"CascadeWrapDirection={config.CascadeWrapDirection}.");

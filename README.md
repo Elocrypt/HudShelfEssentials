@@ -110,6 +110,10 @@ back, so the remembered spot doesn't drift no matter which one you
 close. Hotkey-toggleable dialogs (inventory, character sheet, etc.) are
 not cascaded — each simply reopens where you last left it.
 
+Note: while **Immersive Mouse Mode** is enabled, position memory stands
+down and windows open at their vanilla spots — forcing positions in that
+mode otherwise leaves storage windows off-screen.
+
 ## Compatibility
 
 <!-- COMPATIBILITY (hand-maintained - do not auto-overwrite) -->
@@ -143,8 +147,8 @@ Requires the **.NET 10 SDK** (the project targets .NET 10 / C# 12).
 ## Troubleshooting
 
 **Nothing drags.** Confirm HudShelf is installed. The client log will
-show `HudShelfEssentials build v0.4.0 starting` followed by either
-`Active. Draggable elements: …` (working) or
+show a startup line such as `HudShelfEssentials build v0.4.1 starting`
+followed by either `Active. Draggable elements: …` (working) or
 `HudShelf library not detected` (HudShelf missing or failed to load).
 
 **One HUD won't drag.** Its patch failed at startup. Search the client

@@ -129,6 +129,7 @@ namespace HudShelf.Essentials.Patches;
 internal static class DialogPositionPatches
 {
     private static DialogPositionStore? _store;
+    private static ICoreClientAPI?      _capi;
 
     /// <summary>
     /// Type names of dialogs we never persist. Centered/modal dialogs
@@ -196,10 +197,30 @@ internal static class DialogPositionPatches
 
     public static void Configure(
         DialogPositionStore  store,
+        ICoreClientAPI       capi,
         CascadeWrapDirection wrapDirection = CascadeWrapDirection.Left)
     {
         _store          = store;
+        _capi           = capi;
         _wrapDirection  = wrapDirection;
+    }
+
+    /// <summary>
+    /// Immersive Mouse Mode changes how interaction dialogs are presented
+    /// and mouse-grabbed; our forced repositioning leaves storage UIs
+    /// off-screen under it. While it's on we stand down and let vanilla
+    /// place dialogs. Reads the clientsettings.json flag; any problem
+    /// reading it is treated as "off" so the normal path is never lost.
+    /// </summary>
+    private static bool IsImmersiveMouseMode()
+    {
+        try
+        {
+            var b = _capi?.Settings?.Bool;
+            if (b != null) return b["immersiveMouseMode"];
+        }
+        catch { /* setting absent / not yet initialised — treat as off */ }
+        return false;
     }
 
     public static bool TryApply(Harmony harmony)
@@ -248,6 +269,7 @@ internal static class DialogPositionPatches
 
         try
         {
+            if (IsImmersiveMouseMode()) return;
             if (ShouldSkip(__instance)) return;
 
             var dialogKey = ResolveDialogKey(__instance);
@@ -400,6 +422,14 @@ internal static class DialogPositionPatches
 
         try
         {
+            // While IMM is on we don't reposition. Still drop any live-list
+            // / offset bookkeeping (no-op if this dialog was opened under
+            // IMM) so a later IMM-off cascade doesn't count a phantom slot.
+            if (IsImmersiveMouseMode())
+            {
+                RemoveLiveDialog(__instance);
+                return;
+            }
             if (ShouldSkip(__instance)) return;
 
             var dialogKey = ResolveDialogKey(__instance);
@@ -861,6 +891,7 @@ internal static class DialogPositionPatches
     {
         _diagCount      = 0;
         _store          = null;
+        _capi           = null;
         _wrapDirection  = CascadeWrapDirection.Left;
         _liveDialogs.Clear();
         // _appliedOffset is a ConditionalWeakTable — no Clear(); entries

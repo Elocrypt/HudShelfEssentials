@@ -11,6 +11,21 @@ saved position keys; those are called out below when they happen.
 
 (Nothing parked.)
 
+## [0.4.1] — 2026/05/29
+
+### Fixed
+- **Immersive Mouse Mode compatibility.** Storage and inventory windows
+  no longer fail to appear when Immersive Mouse Mode (IMM) is enabled.
+  The dialog-position-persistence layer now stands down while IMM is
+  active and lets Vintage Story position those windows itself — forcing
+  a saved position in that mode was leaving them off-screen. The
+  `immersiveMouseMode` client setting is read at each dialog open/close,
+  so toggling IMM mid-session takes effect on the next open. Reads are
+  fail-safe: any problem reading the setting is treated as "off", so the
+  normal persistence path is never lost to a bad read. Closing a window
+  under IMM still clears its cascade bookkeeping, so toggling IMM while a
+  window is open can't leave a phantom slot in the next cascade.
+
 ## [0.4.0] — 2026/05/29
 
 Per-bar dragging for HudUI's edge bars, position persistence for
@@ -52,6 +67,7 @@ cluster-only behaviour.
   entries only); `CaptureEntry` writes `fixedX = absX/scale` with a
   zeroed `fixedOffsetX` so prior compensation never accumulates across
   opens.
+- **Per-bar dragging.** When HudUI 1.1.1+ is loaded, each edge bar
   (health, saturation, oxygen, temporal stability, and thirst when
   HydrateOrDiedrate is installed) is rehomed out of the HudHotbar
   cluster into its own `HudStandaloneBar` dialog and registered with
