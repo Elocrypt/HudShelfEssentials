@@ -28,4 +28,11 @@ internal static class PatchLogger
 
     public static void Info(string message) =>
         _logger?.Notification("[HudShelfEssentials] {0}", message);
+
+    /// <summary>
+    /// Dev-time diagnostics. Routed to the debug log so they're available
+    /// for troubleshooting without spamming the notification log at release.
+    /// </summary>
+    public static void Debug(string message) =>
+        _logger?.Debug("[HudShelfEssentials] {0}", message);
 }

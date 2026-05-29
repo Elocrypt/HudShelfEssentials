@@ -10,51 +10,57 @@ namespace HudShelf.Essentials.Patches;
 
 /// <summary>
 /// Bridges <c>HudHotbar</c> (Vintagestory.Client.NoObf) into HudShelf.
+///
+/// IMPORTANT — <c>SingleComposer</c> is hardcoded in <c>GuiDialog</c>:
+///
+///   <code>
+///   public GuiComposer SingleComposer
+///   {
+///       get { return Composers["single"]; }
+///       set { Composers["single"] = value; }
+///   }
+///   </code>
+///
+///   <c>HudHotbar</c> stores its composer at <c>Composers["hotbar"]</c>, so
+///   <c>SingleComposer</c> returns null. We reach the composer directly
+///   via <c>Composers[ComposerKey]</c>. HudShelf's <c>HitTester</c> is
+///   patched separately in <see cref="HudShelfPatches"/> with an
+///   anchor+offset fallback for the same reason.
+///
+/// Outline-aligned positioning (m15b)
+/// ==================================
+///
+/// The hotbar composes its outer at <c>dialogBounds.FlatCopy().FixedGrow(0, 20)</c>,
+/// making the outer 20 logical px taller than the inner dialogBounds.
+/// Inner is then <c>CenterBottom</c>-aligned within outer (with the inner's
+/// own <c>(0, 5)</c> alignment offset), so inner.TL ends up
+/// <em>22.5 physical px below</em> outer.TL at the standard 1.5× GUI
+/// scale. If we set <c>GetBounds = outer.OuterSize</c> and apply
+/// HudShelf's target to outer.TL — as we did pre-m15b — the outline
+/// extends 22.5 px above the visible slots and feels off when dragging.
+///
+/// Fix: report inner size in <c>GetBounds</c> (so the outline matches the
+/// rendered slot grid) and target inner.TL with the applied position:
+///
+///   <c>outer.TL = innerTarget − (inner.TL − outer.TL)</c>
+///
+/// The <c>(inner.TL − outer.TL)</c> delta is determined entirely by the
+/// composer's static layout (FixedGrow + alignment), so it stays constant
+/// across drags but scales with the GUI-scale setting — we re-read it
+/// every apply rather than caching.
+///
+/// Recomposing during drag
+/// =======================
+///
+/// <see cref="ReapplyPosition"/> does NOT re-invoke vanilla
+/// <c>ComposeGuis</c> — which would dispose the existing composer and
+/// build fresh elements at default state. Same in-place apply path as the
+/// initial postfix. This matters more for the statbar (preserves bar
+/// values) but we use the consistent approach here too.
+///
+/// Open follow-ups (intentionally NOT addressed in this version): none
+/// remaining for the hotbar.
 /// </summary>
-/// <remarks>
-/// <para>
-/// <b>Composer access.</b> <c>SingleComposer</c> is hardcoded on
-/// <c>GuiDialog</c> as <c>get => Composers["single"]; set => Composers["single"] = value;</c>.
-/// <c>HudHotbar</c> stores its composer at <c>Composers["hotbar"]</c>,
-/// so <c>SingleComposer</c> returns null. We reach the composer
-/// directly via the indexer. HudShelf's <c>HitTester</c> is patched
-/// separately in <see cref="HudShelfPatches"/> with an anchor+offset
-/// fallback for the same reason.
-/// </para>
-/// <para>
-/// <b>Outline-aligned positioning.</b> The hotbar composes its outer
-/// at <c>dialogBounds.FlatCopy().FixedGrow(0, 20)</c>, making the
-/// outer 20 logical px taller than the inner dialogBounds. The inner
-/// is then <c>CenterBottom</c>-aligned within outer (with its own
-/// <c>(0, 5)</c> alignment offset), so inner.TL ends up roughly 22.5
-/// physical px below outer.TL at the standard 1.5× GUI scale. If we
-/// reported outer size to HudShelf and targeted outer.TL with the
-/// applied position, the outline would extend 22.5 px above the
-/// visible slots and feel off when dragging.
-/// </para>
-/// <para>
-/// Fix: report inner size in <c>GetBounds</c> so the outline matches
-/// the rendered slot grid, and target inner.TL with the applied
-/// position:
-/// </para>
-/// <code>
-///   outer.TL = innerTarget − (inner.TL − outer.TL)
-/// </code>
-/// <para>
-/// The <c>(inner.TL − outer.TL)</c> delta is determined entirely by
-/// the composer's static layout (FixedGrow + alignment), so it stays
-/// constant across drags but scales with the GUI-scale setting — we
-/// re-read it every apply rather than caching.
-/// </para>
-/// <para>
-/// <b>Recomposing during drag.</b> <see cref="ReapplyPosition"/> does
-/// not re-invoke vanilla <c>ComposeGuis</c> — that would dispose the
-/// existing composer and build fresh elements at default state. The
-/// in-place apply path is the same as the initial postfix; we
-/// <c>composer.Compose()</c> on the existing composer so its baked
-/// dialog background re-renders at the new position.
-/// </para>
-/// </remarks>
 internal static class HotbarPatches
 {
     private const string ComposerKey = "hotbar";
@@ -67,6 +73,11 @@ internal static class HotbarPatches
 
     private static bool _warnedNoComposer;
     private static bool _composersDumped;
+
+    // Light diagnostic — first few applies only, so the next log can
+    // confirm the new math is reaching reasonable target values.
+    private const int  DiagLimit = 4;
+    private static int _diagCount;
 
     public static void Configure(ShelfBridge bridge) => _bridge = bridge;
 
@@ -122,16 +133,13 @@ internal static class HotbarPatches
             EnsureRegistered(__instance, composer);
 
             if (_handles.TryGetValue(__instance, out var handle))
-                ApplyAndRecompose(composer, handle);
+                ApplyAndRecompose(composer, handle, callsite: "postfix");
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(ComposeGuis_Postfix), ex); }
     }
 
     public static void OnRenderGUI_Prefix(HudElement __instance)
     {
-        // Late-registration safety net for the case where ComposeGuis
-        // ran before our bridge was ready (rare but possible — e.g.
-        // mod-load ordering races on first world join).
         if (_bridge is not { IsAvailable: true }) return;
         if (_handles.TryGetValue(__instance, out _)) return;
 
@@ -141,7 +149,7 @@ internal static class HotbarPatches
             if (composer == null) return;
             if (EnsureRegistered(__instance, composer) &&
                 _handles.TryGetValue(__instance, out var handle))
-                ApplyAndRecompose(composer, handle);
+                ApplyAndRecompose(composer, handle, callsite: "render-prefix");
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(OnRenderGUI_Prefix), ex); }
     }
@@ -151,23 +159,31 @@ internal static class HotbarPatches
         if (_handles.TryGetValue(hud, out _)) return true;
         if (_bridge is null) return false;
 
-        // Capture vanilla pixel position of the INNER dialogBounds.
-        // ComposeGuis just ran, so inner.renderX/Y is at its vanilla
-        // anchor — we convert that to HudShelf's
-        // (BottomCenter, offsetX, offsetY) form so a fresh user with
-        // no saved position lands the hotbar at vanilla.
+        // Capture vanilla pixel position of the INNER dialogBounds. ComposeGuis
+        // just ran, so inner.renderX/Y is at its vanilla anchor — we convert
+        // that to HudShelf's (BottomCenter, offsetX, offsetY) form so a fresh
+        // user with no saved position lands the hotbar at vanilla. Same
+        // technique used in StatbarPatches.RegisterBar.
         var inner = ResolveInner(composer);
         double defaultOffsetX = 0.0;
         double defaultOffsetY = 0.0;
 
         if (inner != null)
         {
-            double screenW = composer.Api.Render.FrameWidth;
-            double screenH = composer.Api.Render.FrameHeight;
-            double innerW  = inner.OuterWidth;
-            double innerH  = inner.OuterHeight;
-            defaultOffsetX = inner.renderX - screenW / 2.0 + innerW / 2.0;
-            defaultOffsetY = inner.renderY - screenH       + innerH;
+            double screenW  = composer.Api.Render.FrameWidth;
+            double screenH  = composer.Api.Render.FrameHeight;
+            double innerW   = inner.OuterWidth;
+            // The outer composer (dialogBounds.FlatCopy().FixedGrow(0, 20))
+            // clips its children to its own bounds. The inner is shifted down
+            // by WithFixedAlignmentOffset(0, 5), so inner.bottom extends 5
+            // logical px (7.5 raw at ×1.5) below outer.bottom and is clipped.
+            // Effective visible height = outer.OuterHeight − delta, where
+            // delta = distance from outer.TL to inner.TL (37.5 raw at ×1.5,
+            // constant for this layout regardless of dialog position).
+            double deltaY   = inner.renderY  - composer.Bounds.renderY;
+            double visibleH = composer.Bounds.OuterHeight - deltaY;
+            defaultOffsetX  = inner.renderX - screenW / 2.0 + innerW / 2.0;
+            defaultOffsetY  = inner.renderY - screenH       + visibleH;
         }
         else
         {
@@ -182,17 +198,18 @@ internal static class HotbarPatches
             dialog:           hud,
             defaultOffsetX:   defaultOffsetX,
             defaultOffsetY:   defaultOffsetY,
-            // Report INNER size (the slot grid's parent dialogBounds) so
-            // the outline matches visible content. Fall back to outer if
-            // inner can't be recovered yet (e.g. an unexpected compose
-            // state) so HudShelf still gets a non-zero size.
+            // Report the clipped visible height, not inner.OuterHeight.
+            // The outer clips the inner's bottom 5 logical px, so the
+            // edit-mode outline must match the actual rendered extent.
             getBounds:        () =>
             {
                 var c = GetComposer(hud);
                 if (c == null) return (0, 0);
                 var i = ResolveInner(c);
-                if (i != null) return (i.OuterWidth, i.OuterHeight);
-                return (c.Bounds.OuterWidth, c.Bounds.OuterHeight);
+                if (i == null) return (c.Bounds.OuterWidth, c.Bounds.OuterHeight);
+                double dY = i.renderY - c.Bounds.renderY;
+                double vh = c.Bounds.OuterHeight - dY;
+                return (i.OuterWidth, Math.Max(0, vh));
             },
             onPositionChanged: _ => ReapplyPosition(hud));
 
@@ -206,9 +223,9 @@ internal static class HotbarPatches
 
     /// <summary>
     /// Recovers the inner dialogBounds from the composer by climbing one
-    /// level up from the hotbar slot grid's bounds. Vanilla wires the
-    /// slot grid as a direct child of the dialogBounds via
-    /// BeginChildElements, so the slot grid's ParentBounds is the inner.
+    /// level up from the hotbar slot grid's bounds. Vanilla wires the slot
+    /// grid as a direct child of the dialogBounds via BeginChildElements,
+    /// so the slot grid's ParentBounds IS the inner.
     /// </summary>
     private static ElementBounds? ResolveInner(GuiComposer composer)
     {
@@ -224,19 +241,19 @@ internal static class HotbarPatches
             if (!_handles.TryGetValue(hud, out var handle)) return;
             var composer = GetComposer(hud);
             if (composer == null) return;
-            ApplyAndRecompose(composer, handle);
+            ApplyAndRecompose(composer, handle, callsite: "reapply");
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(ReapplyPosition), ex); }
     }
 
     /// <summary>
-    /// Applies HudShelf's position so that the inner dialogBounds (and
-    /// its visible slot grid) lands at the target screen pixel. Outer
+    /// Apply HudShelf's position so that the INNER dialogBounds (and its
+    /// visible slot grid) lands at the target screen pixel. Outer
     /// composer.Bounds is set to <c>innerTarget − (inner.TL − outer.TL)</c>
-    /// so the cascade through CalcWorldBounds deposits inner exactly
-    /// where HudShelf wants.
+    /// so that the cascade through <c>CalcWorldBounds</c> deposits inner
+    /// exactly where we want.
     /// </summary>
-    private static void ApplyAndRecompose(GuiComposer composer, object handle)
+    private static void ApplyAndRecompose(GuiComposer composer, object handle, string callsite)
     {
         if (_bridge is null) return;
 
@@ -245,31 +262,55 @@ internal static class HotbarPatches
 
         if (inner == null)
         {
-            // Degraded path: no inner means we can't outline-align. Fall
-            // back to outer-targeted apply — the visible content will be
-            // roughly 22.5 px below the outline.
+            // Degraded path: no inner means we can't outline-align. Fall back
+            // to the pre-m15b behaviour — apply target to outer.TL. The
+            // visible content will be ~22.5 px below the outline, same as
+            // before this build. Log so the regression is observable.
+            if (_diagCount < DiagLimit)
+            {
+                _diagCount++;
+                PatchLogger.Debug(
+                    $"DIAG hotbar {callsite} #{_diagCount}: inner unavailable, " +
+                    $"falling back to outer-targeted apply.");
+            }
             _bridge.ApplyCurrentPosition(handle, outer);
             composer.Composed = false;
             composer.Compose();
             return;
         }
 
-        if (!_bridge.TryComputeAbsoluteTarget(handle, inner.OuterWidth, inner.OuterHeight,
+        // Diagnostic snapshot of pre-state for log verification.
+        double preOuterRX = outer.renderX;
+        double preOuterRY = outer.renderY;
+        double preInnerRX = inner.renderX;
+        double preInnerRY = inner.renderY;
+        double preMargX   = outer.absMarginX;
+        double preMargY   = outer.absMarginY;
+
+        // The inner-vs-outer pixel delta is set by composer's static layout
+        // (FixedGrow + alignment). Read fresh because it scales with GUI
+        // scale, but it's invariant under outer's position — we read it
+        // BEFORE moving outer.
+        double deltaX = inner.renderX - outer.renderX;
+        double deltaY = inner.renderY - outer.renderY;
+
+        // HudShelf's target is computed for the VISIBLE height (outer.OuterHeight
+        // minus delta), which is exactly what getBounds reports. Using
+        // inner.OuterHeight here while getBounds reports visibleH would cause
+        // drift equal to the clipped gap (5 logical px / 7.5 raw at ×1.5).
+
+        double visibleH = outer.OuterHeight - deltaY;
+        if (!_bridge.TryComputeAbsoluteTarget(handle, inner.OuterWidth, visibleH,
                                               out var innerTargetX, out var innerTargetY))
         {
             return;
         }
 
-        // The inner-vs-outer pixel delta is set by composer's static
-        // layout (FixedGrow + alignment). Read fresh because it scales
-        // with GUI scale, but it's invariant under outer's position — we
-        // read it BEFORE moving outer.
-        double deltaX = inner.renderX - outer.renderX;
-        double deltaY = inner.renderY - outer.renderY;
-
+        // Translate inner-target back to where outer needs to sit.
         double outerTargetX = innerTargetX - deltaX;
         double outerTargetY = innerTargetY - deltaY;
 
+        // Then it's the proven outer-bound recipe (see ShelfBridge remarks).
         double scale = outer.fixedWidth > 0
             ? outer.OuterWidth / outer.fixedWidth
             : 1.0;
@@ -283,19 +324,31 @@ internal static class HotbarPatches
         outer.CalcWorldBounds();
 
         // Force a full Compose pass so the cascade runs through all
-        // children. The hotbar's outer has a baked dialog background
-        // that needs to re-render at the new position — CalcWorldBounds
-        // alone (the lighter-weight per-bar pattern from
-        // StatbarPatches) is not sufficient because of those static
-        // surfaces.
+        // children. The hotbar's outer has a baked dialog BG that needs to
+        // re-render at the new position — bar.Bounds.CalcWorldBounds() alone
+        // (the lighter-weight per-bar pattern from StatbarPatches) is not
+        // sufficient here because of those static surfaces.
         composer.Composed = false;
         composer.Compose();
+
+        if (_diagCount < DiagLimit)
+        {
+            _diagCount++;
+            PatchLogger.Debug(
+                $"DIAG hotbar {callsite} #{_diagCount}: " +
+                $"innerTarget=({innerTargetX:0},{innerTargetY:0}) " +
+                $"delta=({deltaX:0.0},{deltaY:0.0}) " +
+                $"outerTarget=({outerTargetX:0},{outerTargetY:0}) " +
+                $"preOuterR=({preOuterRX:0},{preOuterRY:0}) preInnerR=({preInnerRX:0},{preInnerRY:0}) " +
+                $"absMargin=({preMargX:0.0},{preMargY:0.0}) " +
+                $"postOuterR=({outer.renderX:0},{outer.renderY:0}) " +
+                $"postInnerR=({inner.renderX:0},{inner.renderY:0})");
+        }
     }
 
     /// <summary>
-    /// Returns the hotbar's actual composer. SingleComposer is
-    /// hardcoded to <c>Composers["single"]</c> and will always be null
-    /// for HudHotbar.
+    /// Returns the hotbar's actual composer. <c>SingleComposer</c> is hardcoded
+    /// to <c>Composers["single"]</c> and will always be null for HudHotbar.
     /// </summary>
     private static GuiComposer? GetComposer(HudElement hud)
     {
@@ -311,7 +364,7 @@ internal static class HotbarPatches
         _composersDumped = true;
         try
         {
-            PatchLogger.Info(
+            PatchLogger.Debug(
                 $"Hotbar Composers keys: [{SafeKeys(hud)}]. " +
                 $"SingleComposer={(hud.SingleComposer is null ? "null" : "ok")}.");
         }

@@ -9,68 +9,104 @@ using Vintagestory.API.Client;
 namespace HudShelf.Essentials.Patches;
 
 /// <summary>
-/// Bridges the vanilla minimap — the HUD-mode of
-/// <c>Vintagestory.GameContent.GuiDialogWorldMap</c>, shipped in
-/// VSSurvivalMod — into HudShelf.
-/// </summary>
-/// <remarks>
-/// <para>
-/// <b>Single choke point.</b> The dialog holds two pre-built composers
-/// as fields (<c>fullDialog</c> for the M-key full-screen worldmap and
-/// <c>hudDialog</c> for the minimap overlay). On every open, vanilla's
-/// <c>OnGuiOpened</c> assigns <c>SingleComposer = hudDialog</c> when
-/// <c>dialogType == HUD</c>, then directly writes
-/// <c>Bounds.Alignment + fixedOffsetX/Y</c> based on the
-/// <c>minimapHudPosition</c> setting (0-3 → one of four corners), then
-/// calls <c>SingleComposer.ReCompose()</c>. That is the sole place
-/// minimap positioning happens — there is no <c>Every250ms</c>-style
-/// loop fighting us per tick. A single Postfix on <c>OnGuiOpened</c>
-/// covers it.
-/// </para>
-/// <para>
-/// <b>F6+Shift hotkey override.</b> Vanilla registers a
-/// <c>minimapposition</c> hotkey (default F6+Shift) that cycles
-/// <c>minimapHudPosition</c> through 0..3 and re-invokes
+/// Bridges the vanilla minimap (HUD-mode of <c>GuiDialogWorldMap</c>,
+/// shipped in <c>VSSurvivalMod</c>) into HudShelf.
+///
+/// Architecture
+/// ============
+///
+/// <c>GuiDialogWorldMap</c> extends <c>GuiDialogGeneric</c> and uses
+/// <c>SingleComposer</c> (NOT the <c>Composers</c> dict) — so we read
+/// the composer directly, no <c>DlgComposers</c> tolerant lookup needed.
+/// It holds two pre-built composers as fields: <c>fullDialog</c> (M-key
+/// full-screen worldmap) and <c>hudDialog</c> (the minimap overlay).
+/// On every open, vanilla's <c>OnGuiOpened</c> assigns
+/// <c>SingleComposer = hudDialog</c> when <c>dialogType == HUD</c>, then
+/// directly writes <c>Bounds.Alignment + fixedOffsetX + fixedOffsetY</c>
+/// based on the <c>minimapHudPosition</c> setting (0-3 → one of four
+/// corners), then calls <c>SingleComposer.ReCompose()</c>.
+///
+/// That <c>OnGuiOpened</c> write is the SOLE choke point for minimap
+/// positioning in vanilla — there is no <c>Every250ms</c>-style loop
+/// fighting us per tick. So we only need a single Postfix.
+///
+/// Why we patch <c>OnGuiOpened</c> and not the constructor
+/// =======================================================
+///
+/// The constructor pre-composes both <c>fullDialog</c> and <c>hudDialog</c>
+/// before the minimap is ever shown. We could capture defaults there,
+/// but we'd have to dance around the fact that <c>SingleComposer</c>
+/// isn't assigned yet. <c>OnGuiOpened</c> is cleaner: by the time it
+/// returns, vanilla has assigned <c>SingleComposer</c>, written the
+/// corner position, and called <c>ReCompose</c>. Our Postfix runs after
+/// all that — <c>SingleComposer.Bounds.renderX/Y</c> reflects vanilla's
+/// chosen corner, which is exactly the default we want to capture and
+/// then override.
+///
+/// The F6+Shift hotkey override
+/// ============================
+///
+/// Vanilla registers a <c>minimapposition</c> hotkey (default F6+Shift)
+/// that cycles <c>minimapHudPosition</c> through 0..3 and re-invokes
 /// <c>ToggleMap(HUD)</c> → <c>Open(HUD)</c> → <c>OnGuiOpened</c>. Each
 /// re-open fires our Postfix again, which re-applies the HudShelf-
-/// stored position — so the vanilla "cycle corner" hotkey is
-/// effectively dead once a minimap is registered. The user repositions
-/// through HudShelf edit mode instead. We log a one-shot notice on
-/// first registration so this surfaces plainly rather than being a
-/// silent "my hotkey broke" mystery.
-/// </para>
-/// <para>
-/// <b>Composer access.</b> <c>SingleComposer</c> is used directly here
-/// (not the <c>Composers</c> dictionary) so we read it without any
-/// reflection or tolerant-dict patterns.
-/// </para>
-/// <para>
-/// <b>Bounds layout.</b> HUD-mode bounds:
-/// <c>bgBounds = ElementBounds.Fill.WithFixedPadding(2)</c> wrapping a
-/// 250×250 mapBounds. The Fill + FitToChildren combo means
-/// <c>fixedWidth == 0</c> at compose time, which trips the
-/// <see cref="ShelfBridge"/>'s <c>RuntimeEnv.GUIScale</c> fallback
-/// automatically.
-/// </para>
-/// <para>
-/// <b>No composer.ReCompose() in the apply path.</b> Vanilla calls
-/// ReCompose after its own corner write, presumably to rebuild any
-/// alignment-dependent visual cache. Our path uses
-/// <c>Alignment=None + fixedX/Y</c> via
-/// <see cref="ShelfBridge.ApplyCurrentPosition"/>, which only needs
-/// <c>CalcWorldBounds</c> — rendering reads <c>renderX/Y</c> each frame
-/// via the parent chain. The map's chunk-loading logic operates in
-/// world coordinates (block positions), independent of where on-screen
-/// the minimap is drawn, so position changes don't trigger chunk
-/// reloads.
-/// </para>
-/// </remarks>
+/// stored position. Net effect: the vanilla "cycle corner" hotkey is
+/// effectively dead once a minimap is registered with HudShelf — the
+/// user repositions through HudShelf edit mode instead.
+///
+/// This is the right tradeoff for v1 (HudShelf is the single source of
+/// truth for HUD positioning), but it surprises anyone who's used to
+/// the vanilla hotkey. We log a one-shot notice on first registration
+/// so the change shows up plainly in the log instead of being a silent
+/// "my hotkey broke" mystery.
+///
+/// Bounds layout
+/// =============
+///
+/// HUD-mode bounds: <c>bgBounds = ElementBounds.Fill.WithFixedPadding(2)</c>
+/// wrapping a 250×250 mapBounds. The <c>Fill + FitToChildren</c> pattern
+/// means <c>fixedWidth == 0</c> at compose time — <see cref="ShelfBridge"/>'s
+/// m15e fallback to <c>RuntimeEnv.GUIScale</c> handles this case
+/// automatically (same situation as block-info and coords).
+///
+/// Why no <c>composer.ReCompose()</c> in the apply path
+/// ====================================================
+///
+/// Vanilla calls <c>ReCompose()</c> after writing the corner position,
+/// presumably to rebuild the visual cache at the new alignment. Our
+/// path writes <c>Alignment=None + fixedX/Y</c> via
+/// <see cref="ShelfBridge.ApplyCurrentPosition"/>, which only calls
+/// <c>CalcWorldBounds</c>. Rendering reads <c>renderX/Y</c> each frame
+/// via the parent chain (same as coords + statbars), so a pure
+/// <c>CalcWorldBounds</c> moves the bound on the next frame.
+///
+/// The map's chunk-loading logic operates in WORLD coordinates (block
+/// positions) — independent of where on-screen the minimap is drawn —
+/// so position changes don't trigger chunk reloads. Safe to skip
+/// <c>ReCompose</c>. If a future test shows visual lag, add it back
+/// the same way <c>BlockInfoPatches</c> does for block-info.
+///
+/// Mod-interop note (AltMapIconRendererContinued)
+/// ==============================================
+///
+/// That mod hooks into the minimap to render custom icons. It almost
+/// certainly patches <c>GuiElementMap</c> or attaches a <c>MapLayer</c>,
+/// not <c>GuiDialogWorldMap.OnGuiOpened</c> — but if it DOES patch
+/// <c>OnGuiOpened</c>, our Postfix runs after theirs (Harmony orders
+/// postfixes by priority; default order is install-time, but with our
+/// per-patch try/catch isolation a conflict at most disables our patch,
+/// not theirs).
+/// </summary>
 internal static class MinimapPatches
 {
     private static ShelfBridge? _bridge;
     private static MethodInfo?  _onGuiOpenedMethod;
 
     private static readonly ConditionalWeakTable<GuiDialog, object> _handles = new();
+    private const int  DiagLimit = 4;
+    private static int _diagCount;
+
+    /// <summary>One-shot guard so the hotkey-override notice fires once per session.</summary>
     private static bool _hotkeyNoteLogged;
 
     public static void Configure(ShelfBridge bridge) => _bridge = bridge;
@@ -82,14 +118,16 @@ internal static class MinimapPatches
         {
             PatchLogger.Info(
                 "Could not resolve GuiDialogWorldMap. Minimap repositioning unavailable. " +
-                "Expected on vanilla creative worlds that don't load VSSurvivalMod.");
+                "If you don't have the survival pack loaded (vanilla creative-only worlds " +
+                "without VSSurvivalMod), this is expected.");
             return false;
         }
         PatchLogger.Info($"Resolved minimap dialog type: {type.FullName}");
 
-        // OnGuiOpened is the override on GuiDialogWorldMap. Use DeclaredOnly
-        // — Harmony rejects patching inherited methods through derived
-        // types ("You can only patch implemented methods/constructors").
+        // OnGuiOpened is declared on GuiDialogWorldMap (overrides the base).
+        // DeclaredOnly so we patch THIS class's override, not the base —
+        // Harmony rejects "patching inherited methods through derived
+        // types" (handoff: m15c BlockInfo OnRenderGUI lesson).
         _onGuiOpenedMethod = type.GetMethod(
             "OnGuiOpened",
             BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
@@ -97,7 +135,7 @@ internal static class MinimapPatches
         {
             PatchLogger.Info(
                 $"'{type.Name}': OnGuiOpened not found as a declared override. " +
-                "Minimap repositioning will not activate. Vanilla minimap behavior unchanged.");
+                "Minimap repositioning will NOT activate. Vanilla minimap behavior unchanged.");
             return false;
         }
 
@@ -111,16 +149,21 @@ internal static class MinimapPatches
         if (_bridge is not { IsAvailable: true }) return;
         try
         {
-            // Patch only the HUD-mode minimap. The full-screen worldmap is
-            // a CenterMiddle modal that the user opens intentionally with
-            // M — repositioning it would be surprising and is out of scope.
-            // dialogType is set inside Open(type) before TryOpen calls
-            // this method, so DialogType is reliable here.
+            // Patch ONLY the HUD-mode minimap, not the full-screen worldmap.
+            // The full worldmap is a CenterMiddle modal that the user opens
+            // intentionally with M — repositioning that would be confusing
+            // and out of scope. dialogType is set inside Open(type) before
+            // TryOpen calls this method, so DialogType is reliable here.
             if (__instance.DialogType != EnumDialogType.HUD) return;
 
             var composer = __instance.SingleComposer;
             if (composer == null)
             {
+                // Defensive: vanilla's OnGuiOpened assigns SingleComposer
+                // to hudDialog at the top of the HUD branch (line 237 of
+                // the 1.22.0 decompile). If it's null here, the dialog
+                // pipeline broke upstream — log loudly so it's not a
+                // silent failure (m15j/m15k lesson).
                 PatchLogger.Info(
                     "Minimap OnGuiOpened_Postfix: SingleComposer is null after vanilla " +
                     "OnGuiOpened ran. Cannot register.");
@@ -130,7 +173,7 @@ internal static class MinimapPatches
             if (EnsureRegistered(__instance, composer) &&
                 _handles.TryGetValue(__instance, out var handle))
             {
-                ApplyPosition(composer, handle);
+                ApplyPosition(composer, handle, callsite: "ongui-opened");
             }
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(OnGuiOpened_Postfix), ex); }
@@ -147,10 +190,15 @@ internal static class MinimapPatches
         double h       = bounds.OuterHeight;
 
         // Inverse of ShelfBridge.TryComputeAbsoluteTarget for TopRight
-        // (HudShelf's enum name; vanilla's anchor is EnumDialogArea.RightTop).
-        // The captured offsets reflect whichever corner vanilla just applied
-        // (per minimapHudPosition setting 0..3). At 1.5× scale + default
-        // DialogToScreenPadding the offsets come out around (−15, 15).
+        // (HudShelf's enum name; vanilla's anchor is EnumDialogArea.RightTop —
+        // same corner, inverted word order — see CoordsPatches m16b notes):
+        //   absX = screenW + offsetX − hudW  ⇒  offsetX = absX − screenW + hudW
+        //   absY = 0       + offsetY − 0     ⇒  offsetY = absY
+        // The captured offsets reflect WHICHEVER corner vanilla just applied
+        // (per minimapHudPosition setting 0..3). If the user has the setting
+        // at corner 2 (LeftBottom), our captured "TopRight" offsets will be
+        // large/negative numbers — HudShelf still handles them correctly
+        // since absolute screen target round-trips through the anchor math.
         double offsetX = bounds.renderX - screenW + w;
         double offsetY = bounds.renderY;
 
@@ -179,9 +227,9 @@ internal static class MinimapPatches
             PatchLogger.Info(
                 "Note: with the minimap registered to HudShelf, the vanilla " +
                 "F6+Shift 'cycle minimap corner' hotkey ('minimapposition') is " +
-                "overridden — our Postfix re-applies the HudShelf-stored " +
-                "position on every re-open. Use HudShelf edit mode (default " +
-                "Ctrl+F8) to reposition the minimap.");
+                "overridden — our Postfix re-applies the HudShelf-stored position " +
+                "on every re-open. Use HudShelf edit mode (default Ctrl+F8) to " +
+                "reposition the minimap.");
         }
         return true;
     }
@@ -194,21 +242,53 @@ internal static class MinimapPatches
             if (!_handles.TryGetValue(hud, out var handle)) return;
             var composer = hud.SingleComposer;
             if (composer == null) return;
+            // Skip when the minimap mode isn't active. HudShelf could in
+            // principle fire onPositionChanged at any time; gating on
+            // DialogType avoids touching the full-worldmap composer if
+            // the user is in the middle of a mode switch.
             if (hud.DialogType != EnumDialogType.HUD) return;
-            ApplyPosition(composer, handle);
+            ApplyPosition(composer, handle, callsite: "drag-reapply");
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(ReapplyPosition), ex); }
     }
 
-    private static void ApplyPosition(GuiComposer composer, object handle)
+    private static void ApplyPosition(GuiComposer composer, object handle, string callsite)
     {
         if (_bridge is null) return;
-        _bridge.ApplyCurrentPosition(handle, composer.Bounds);
+        var bounds = composer.Bounds;
+
+        // Capture pre-state for the DIAG log. Most useful: prove that
+        // vanilla's OnGuiOpened wrote a non-trivial corner-alignment
+        // setup (fixedOffsetX/Y come from GuiStyle.DialogToScreenPadding
+        // with sign flips per corner) and that our CalcWorldBounds-based
+        // Alignment=None recipe lands the bound where HudShelf wants it.
+        double preAbsX     = bounds.absX;
+        double preAbsY     = bounds.absY;
+        double preMargX    = bounds.absMarginX;
+        double preMargY    = bounds.absMarginY;
+        double preFixedOX  = bounds.fixedOffsetX;
+        double preFixedOY  = bounds.fixedOffsetY;
+
+        bool applied = _bridge.ApplyCurrentPosition(handle, bounds);
+
+        if (_diagCount < DiagLimit)
+        {
+            _diagCount++;
+            PatchLogger.Debug(
+                $"DIAG minimap {callsite} #{_diagCount}: applied={applied} " +
+                $"pre absX/Y=({preAbsX:0},{preAbsY:0}) absMargin=({preMargX:0.0},{preMargY:0.0}) " +
+                $"pre fixedOffsetX/Y=({preFixedOX:0.00},{preFixedOY:0.00}) " +
+                $"post absX/Y=({bounds.absX:0},{bounds.absY:0}) " +
+                $"fixedX/Y=({bounds.fixedX:0.00},{bounds.fixedY:0.00}) " +
+                $"Outer={bounds.OuterWidth:0}x{bounds.OuterHeight:0}");
+        }
     }
 
+    /// <summary>Clears cached state so reloads don't dangle.</summary>
     public static void Dispose()
     {
         try { _handles.Clear(); } catch { /* best-effort cleanup */ }
+        _diagCount         = 0;
         _onGuiOpenedMethod = null;
         _hotkeyNoteLogged  = false;
         _bridge            = null;
@@ -218,7 +298,8 @@ internal static class MinimapPatches
     {
         // GuiDialogWorldMap lives in VSSurvivalMod (Vintagestory.GameContent
         // namespace), not in the engine (Vintagestory.Client.NoObf). Walking
-        // every loaded assembly is the right move.
+        // every loaded assembly is the right move — same pattern as
+        // SanityGearPatches.DiscoverShaderPrograms.
         string[] candidates =
         [
             "Vintagestory.GameContent.GuiDialogWorldMap",

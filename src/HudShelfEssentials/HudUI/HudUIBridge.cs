@@ -1,5 +1,8 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
+using HarmonyLib;
 using HudShelf.Essentials.Bridge;
 using HudShelf.Essentials.Patches;
 using Vintagestory.API.Client;
@@ -22,7 +25,7 @@ internal static class HudUIBridge
     private const string HudUiModId  = "hudui";
     private const string LibGuiModId = "gui";
 
-    // Resolved on first init.
+    // Core libGUI / dialog types and accessors.
     private static Type?         _guiBaseType;
     private static PropertyInfo? _windowPosProp;
     private static PropertyInfo? _windowSizeProp;
@@ -32,9 +35,28 @@ internal static class HudUIBridge
     private static FieldInfo?    _sizeXField;
     private static FieldInfo?    _sizeYField;
 
-    public static Type? HudHotbarType    { get; private set; }
-    public static Type? HudBlockInfoType { get; private set; }
-    public static bool  IsAvailable      { get; private set; }
+    // EdgeBarController and friends (HudUI 1.1.1+).
+    private static PropertyInfo? _instanceProp;
+    private static MethodInfo?   _addBarMethod;
+    private static MethodInfo?   _addStandaloneBarMethod;
+    private static MethodInfo?   _removeBarMethod;
+    private static MethodInfo?   _hasBarMethod;
+    private static MethodInfo?   _tryGetBarMethod;
+    private static FieldInfo?    _barsField;
+    private static FieldInfo?    _standaloneDialogsField;
+    private static object?       _sideLeftValue;
+    private static object?       _sideRightValue;
+
+    public static Type?      HudHotbarType         { get; private set; }
+    public static Type?      HudBlockInfoType      { get; private set; }
+    public static Type?      HudStandaloneBarType  { get; private set; }
+    public static Type?      EdgeBarControllerType { get; private set; }
+    public static Type?      EdgeBarConfigType     { get; private set; }
+    public static Type?      EdgeBarSideType       { get; private set; }
+    public static MethodInfo? GuiBaseOnRenderGUI   { get; private set; }
+    public static MethodInfo? AddBarMethod         => _addBarMethod;
+    public static bool       IsAvailable           { get; private set; }
+    public static bool       HasStandaloneBarApi   { get; private set; }
 
     public static bool IsHudUiLoaded(ICoreClientAPI capi)
         => capi.ModLoader.IsModEnabled(HudUiModId);
@@ -71,6 +93,12 @@ internal static class HudUIBridge
             _rootElementProp = _guiBaseType.GetProperty(
                 "RootElement",
                 BindingFlags.Instance | BindingFlags.Public);
+            GuiBaseOnRenderGUI = _guiBaseType.GetMethod(
+                "OnRenderGUI",
+                BindingFlags.Instance | BindingFlags.Public,
+                null,
+                new[] { typeof(float) },
+                null);
 
             if (_windowPosProp == null || _windowSizeProp == null || _rootElementProp == null)
             {
@@ -88,12 +116,15 @@ internal static class HudUIBridge
             if (HudBlockInfoType == null)
                 PatchLogger.Info("HudUIBridge: 'HudUI.HudBlockInfo' not found — block-info integration inactive.");
 
+            ResolveEdgeBarApi();
+
             IsAvailable = HudHotbarType != null || HudBlockInfoType != null;
             if (IsAvailable)
             {
                 PatchLogger.Info(
                     $"HudUIBridge: ready. hotbar={(HudHotbarType != null ? "OK" : "skip")}, " +
-                    $"block-info={(HudBlockInfoType != null ? "OK" : "skip")}.");
+                    $"block-info={(HudBlockInfoType != null ? "OK" : "skip")}, " +
+                    $"standalone-bars={(HasStandaloneBarApi ? "OK" : "skip")}.");
             }
             return IsAvailable;
         }
@@ -101,6 +132,96 @@ internal static class HudUIBridge
         {
             PatchLogger.Warn("HudUIBridge.TryInit", ex);
             return false;
+        }
+    }
+
+    private static void ResolveEdgeBarApi()
+    {
+        EdgeBarControllerType = FindType("HudUI.Widgets.EdgeBarController");
+        EdgeBarConfigType     = FindType("HudUI.Widgets.EdgeBarConfig");
+        EdgeBarSideType       = FindType("HudUI.Widgets.EdgeBarSide");
+        HudStandaloneBarType  = FindType("HudUI.Widgets.HudStandaloneBar");
+
+        if (EdgeBarControllerType == null || EdgeBarConfigType == null
+            || EdgeBarSideType == null || HudStandaloneBarType == null
+            || GuiBaseOnRenderGUI == null)
+        {
+            PatchLogger.Info(
+                "HudUIBridge: standalone bar API unavailable (HudUI 1.1.1+ required for per-bar dragging). " +
+                "Falling back to cluster-only mode.");
+            return;
+        }
+
+        _instanceProp = EdgeBarControllerType.GetProperty(
+            "Instance", BindingFlags.Public | BindingFlags.Static);
+
+        _addBarMethod = EdgeBarControllerType.GetMethod(
+            "AddBar",
+            BindingFlags.Instance | BindingFlags.Public,
+            null,
+            new[] { typeof(string), EdgeBarSideType, EdgeBarConfigType, typeof(int?) },
+            null);
+
+        _addStandaloneBarMethod = EdgeBarControllerType.GetMethod(
+            "AddStandaloneBar",
+            BindingFlags.Instance | BindingFlags.Public,
+            null,
+            new[] { typeof(string), EdgeBarConfigType, typeof(ICoreClientAPI) },
+            null);
+
+        _removeBarMethod = EdgeBarControllerType.GetMethod(
+            "RemoveBar",
+            BindingFlags.Instance | BindingFlags.Public,
+            null,
+            new[] { typeof(string) },
+            null);
+
+        _hasBarMethod = EdgeBarControllerType.GetMethod(
+            "HasBar",
+            BindingFlags.Instance | BindingFlags.Public,
+            null,
+            new[] { typeof(string) },
+            null);
+
+        // TryGetBar has out parameters — look it up by name. There's only one.
+        _tryGetBarMethod = EdgeBarControllerType.GetMethod(
+            "TryGetBar",
+            BindingFlags.Instance | BindingFlags.Public);
+
+        _barsField              = AccessTools.Field(EdgeBarControllerType, "_bars");
+        _standaloneDialogsField = AccessTools.Field(EdgeBarControllerType, "_standaloneDialogs");
+
+        try
+        {
+            _sideLeftValue  = Enum.Parse(EdgeBarSideType, "Left");
+            _sideRightValue = Enum.Parse(EdgeBarSideType, "Right");
+        }
+        catch (Exception ex)
+        {
+            PatchLogger.Warn("HudUIBridge.ResolveEdgeBarApi (Side enum)", ex);
+        }
+
+        HasStandaloneBarApi = _instanceProp != null
+                           && _addBarMethod != null
+                           && _addStandaloneBarMethod != null
+                           && _removeBarMethod != null
+                           && _hasBarMethod != null
+                           && _tryGetBarMethod != null
+                           && _barsField != null
+                           && _standaloneDialogsField != null
+                           && _sideLeftValue != null
+                           && _sideRightValue != null;
+
+        if (!HasStandaloneBarApi)
+        {
+            PatchLogger.Info(
+                $"HudUIBridge: incomplete EdgeBarController surface — " +
+                $"Instance={_instanceProp != null}, AddBar={_addBarMethod != null}, " +
+                $"AddStandaloneBar={_addStandaloneBarMethod != null}, " +
+                $"RemoveBar={_removeBarMethod != null}, HasBar={_hasBarMethod != null}, " +
+                $"TryGetBar={_tryGetBarMethod != null}, _bars={_barsField != null}, " +
+                $"_standaloneDialogs={_standaloneDialogsField != null}, " +
+                $"Side.Left={_sideLeftValue != null}, Side.Right={_sideRightValue != null}.");
         }
     }
 
@@ -169,6 +290,157 @@ internal static class HudUIBridge
         }
     }
 
+    // ---- EdgeBarController helpers (HudUI 1.1.1+) -------------------------
+
+    public static object? GetEdgeBarController()
+        => _instanceProp?.GetValue(null);
+
+    public static bool TryGetBar(object controller, string id,
+                                 out object? side, out object? config)
+    {
+        side   = null;
+        config = null;
+        if (_tryGetBarMethod == null) return false;
+        try
+        {
+            var args = new object?[] { id, null, null };
+            var ok = (bool)_tryGetBarMethod.Invoke(controller, args)!;
+            if (ok)
+            {
+                side   = args[1];
+                config = args[2];
+            }
+            return ok;
+        }
+        catch (Exception ex)
+        {
+            PatchLogger.Warn(nameof(TryGetBar), ex);
+            return false;
+        }
+    }
+
+    public static bool HasBar(object controller, string id)
+    {
+        if (_hasBarMethod == null) return false;
+        try { return (bool)_hasBarMethod.Invoke(controller, new object[] { id })!; }
+        catch (Exception ex) { PatchLogger.Warn(nameof(HasBar), ex); return false; }
+    }
+
+    public static void RemoveBar(object controller, string id)
+    {
+        if (_removeBarMethod == null) return;
+        try { _removeBarMethod.Invoke(controller, new object[] { id }); }
+        catch (Exception ex) { PatchLogger.Warn(nameof(RemoveBar), ex); }
+    }
+
+    public static bool AddStandaloneBar(object controller, string id,
+                                        object config, ICoreClientAPI capi)
+    {
+        if (_addStandaloneBarMethod == null) return false;
+        try
+        {
+            _addStandaloneBarMethod.Invoke(controller, new object[] { id, config, capi });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            PatchLogger.Warn($"{nameof(AddStandaloneBar)}({id})", ex);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Enumerates a snapshot of the currently-registered (non-standalone)
+    /// bars on the controller. Safe to call <c>RemoveBar</c> on each id
+    /// during iteration since we copy the list first.
+    /// </summary>
+    public static IEnumerable<(string id, object side, object config)>
+        EnumerateRegisteredBars(object controller)
+    {
+        if (_barsField == null) yield break;
+
+        var listObj = _barsField.GetValue(controller) as IEnumerable;
+        if (listObj == null) yield break;
+
+        var copy = new List<object>();
+        foreach (var item in listObj) if (item != null) copy.Add(item);
+
+        foreach (var tuple in copy)
+        {
+            var t = tuple.GetType();
+            var idField     = t.GetField("Item1");
+            var sideField   = t.GetField("Item2");
+            var configField = t.GetField("Item3");
+            if (idField == null || sideField == null || configField == null) continue;
+
+            var id     = idField.GetValue(tuple) as string;
+            var side   = sideField.GetValue(tuple);
+            var config = configField.GetValue(tuple);
+            if (id == null || side == null || config == null) continue;
+
+            yield return (id, side, config);
+        }
+    }
+
+    /// <summary>
+    /// Looks up the open <c>HudStandaloneBar</c> dialog for a given id.
+    /// Returns null if no standalone bar with that id is currently open.
+    /// </summary>
+    public static GuiDialog? FindStandaloneDialog(object controller, string id)
+    {
+        if (_standaloneDialogsField == null) return null;
+
+        var listObj = _standaloneDialogsField.GetValue(controller) as IEnumerable;
+        if (listObj == null) return null;
+
+        foreach (var tuple in listObj)
+        {
+            if (tuple == null) continue;
+            var t = tuple.GetType();
+            var idField     = t.GetField("Item1");
+            var dialogField = t.GetField("Item2");
+            if (idField == null || dialogField == null) continue;
+
+            if (idField.GetValue(tuple) as string == id)
+                return dialogField.GetValue(tuple) as GuiDialog;
+        }
+        return null;
+    }
+
+    public static bool IsLeftSide(object sideEnumValue)
+        => _sideLeftValue != null && sideEnumValue.Equals(_sideLeftValue);
+
+    public static void Dispose()
+    {
+        IsAvailable             = false;
+        HasStandaloneBarApi     = false;
+        HudHotbarType           = null;
+        HudBlockInfoType        = null;
+        HudStandaloneBarType    = null;
+        EdgeBarControllerType   = null;
+        EdgeBarConfigType       = null;
+        EdgeBarSideType         = null;
+        GuiBaseOnRenderGUI      = null;
+        _guiBaseType            = null;
+        _windowPosProp          = null;
+        _windowSizeProp         = null;
+        _rootElementProp        = null;
+        _renderObjectProp       = null;
+        _sizeProp               = null;
+        _sizeXField             = null;
+        _sizeYField             = null;
+        _instanceProp           = null;
+        _addBarMethod           = null;
+        _addStandaloneBarMethod = null;
+        _removeBarMethod        = null;
+        _hasBarMethod           = null;
+        _tryGetBarMethod        = null;
+        _barsField              = null;
+        _standaloneDialogsField = null;
+        _sideLeftValue          = null;
+        _sideRightValue         = null;
+    }
+
     private static Type? FindType(string fullName)
     {
         foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
@@ -177,20 +449,5 @@ internal static class HudUIBridge
             if (t != null) return t;
         }
         return null;
-    }
-
-    public static void Dispose()
-    {
-        IsAvailable       = false;
-        HudHotbarType     = null;
-        HudBlockInfoType  = null;
-        _guiBaseType      = null;
-        _windowPosProp    = null;
-        _windowSizeProp   = null;
-        _rootElementProp  = null;
-        _renderObjectProp = null;
-        _sizeProp         = null;
-        _sizeXField       = null;
-        _sizeYField       = null;
     }
 }

@@ -163,7 +163,7 @@ internal static class HudUIHotbarPatches
         if (_diagCount < DiagLimit)
         {
             _diagCount++;
-            PatchLogger.Info(
+            PatchLogger.Debug(
                 $"DIAG hudui:hotbar apply #{_diagCount}: ok={ok} " +
                 $"size_log=({w_log:0},{h_log:0}) scale={guiScale:0.00} " +
                 $"abs_raw=({absX:0},{absY:0}) → pos_log=({newX:0.0},{newY:0.0}).");

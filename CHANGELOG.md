@@ -11,6 +11,99 @@ saved position keys; those are called out below when they happen.
 
 (Nothing parked.)
 
+## [0.4.0] — 2026/05/29
+
+Per-bar dragging for HudUI's edge bars, position persistence for
+moveable vanilla and block-entity dialogs (with a WoW-bag-style cascade
+for spawn-style windows). Requires HudUI 1.1.1+
+for per-bar dragging; older HudUI versions fall back to 0.3.0's
+cluster-only behaviour.
+
+### Added
+- **Dialog position persistence.** Moveable, title-bar-draggable
+  dialogs now remember where they were left, across sessions, stored in
+  `ModConfig/hudshelfessentials-dialogs.json` (separate from HudShelf's
+  own `positions.json`). Implemented as Postfixes on the base
+  `GuiDialog.TryOpen` / `TryClose`, so any dialog that routes through
+  them is covered without enumerating subclasses. Centered/modal dialogs
+  (escape menu, death screen, etc.) and HUD-type dialogs are skipped.
+  - **Two-tier behaviour.** Singleton dialogs (those with a
+    `ToggleKeyCombinationCode` — inventory, character sheet, macro
+    editor) save on close and restore on open. Spawn-style dialogs (no
+    toggle code — chests, crafting tables, looted entities) treat the
+    saved position as an anchor and cascade WoW-bag style: each new
+    dialog of a type opens below the previous, the column shifts up when
+    it would overflow the bottom edge, and wraps to a new column once
+    full.
+  - **Compact-on-close re-layout.** Closing a cascaded dialog removes it
+    from the type's ordered live list and re-flows the rest, so the
+    column relaxes back down and never leaves a visual gap. Closing a
+    middle slot pulls everything below it up by one.
+  - **Un-shifted anchor persistence.** Only slot 0 (the anchor) writes
+    back to the store on close, and it subtracts the column's current
+    shift before capturing — so the persisted anchor reflects the
+    dialog's true resting position and never drifts, even if the user
+    closes a middle slot, wanders off, then closes slot 0. Higher slots
+    are ephemeral and never write back.
+- **Off-screen-dialog fix.** Some internal VS layout passes re-apply an
+  alignment offset after our restore, leaving the dialog off-screen.
+  `ApplyEntry` now measures the realised `absX/absY` against the saved
+  target and pushes `fixedOffsetX/Y` to close the gap (alignment=None
+  entries only); `CaptureEntry` writes `fixedX = absX/scale` with a
+  zeroed `fixedOffsetX` so prior compensation never accumulates across
+  opens.
+  (health, saturation, oxygen, temporal stability, and thirst when
+  HydrateOrDiedrate is installed) is rehomed out of the HudHotbar
+  cluster into its own `HudStandaloneBar` dialog and registered with
+  HudShelf as an independent draggable. The cluster collapses to just
+  the hotbar; the bars distribute around the screen at sensible
+  defaults that the user can then drag to taste. Positions persist.
+- **`HudUIStandaloneBarPatches`** does the rehoming in two stages:
+  - A one-shot initial pass at `StartClientSide` for bars HudUI
+    registered before our patches loaded (health, saturation,
+    temporal stability, thirst).
+  - A Prefix on `EdgeBarController.AddBar` that intercepts known bar
+    ids registered after startup. The oxygen bar is the only one
+    HudUI adds lazily (it appears when the player enters water and
+    disappears when oxygen recovers), so without this prefix it would
+    still pop into the cluster.
+- **`GuiBase.OnRenderGUI` Postfix** applies the HudShelf-stored
+  position to each rehomed bar every frame. The postfix is gated on a
+  `ConditionalWeakTable` lookup so dialogs we haven't registered cost
+  one weak-table probe and nothing else.
+- **Client config** at `ModConfig/hudshelfessentials.json`, written on
+  first run with default values. Exposes three flags:
+  - `StandaloneBars` (default `true`) — when set to `false`, HudUI's
+    edge bars stay inside the hotbar cluster and none of the standalone
+    bar machinery loads. Useful for players who prefer the original
+    HudUI layout. Changes take effect on next game start.
+  - `PersistDialogPositions` (default `true`) — when set to `false`, the
+    dialog-position-persistence patches are skipped entirely and
+    moveable dialogs fall back to vanilla positions each open.
+  - `CascadeWrapDirection` (`Left`/`Right`, default `Left`) — direction
+    the spawn-style dialog cascade wraps into new columns. `Left` suits
+    ultrawide setups where the anchor sits toward screen-right.
+  - Pre-release builds called the first flag `RehomeAllBars`. The legacy
+    key is migrated automatically on first load with the new name —
+    users who explicitly set it to `false` will keep that preference.
+
+### Notes
+- HudUI version detection is reflection-based. If `AddStandaloneBar`
+  and `TryGetBar` aren't present (HudUI 1.1.0 or earlier), the
+  standalone bar patches skip and the rest of the mod continues
+  exactly as in 0.3.0.
+- Bar position keys are namespaced as `hudui:bar:<id>` (e.g.
+  `hudui:bar:health`). Editing or deleting entries in
+  `ModConfig/hudshelf/positions.json` will reset individual bars to
+  their default screen positions.
+- Other mods that register their own bars via
+  `EdgeBarController.AddBar` are not intercepted — only the known
+  HudUI ids are rehomed.
+- **Known limitation (dialog cascade):** dragging the anchor dialog
+  while sibling dialogs of the same type are open does not re-align the
+  live cascade — siblings stay positioned relative to the previously
+  saved anchor until the next time they open.
+
 ## [0.3.0] — 2026/05/20
 
 Adds compatibility with [HudUI](https://mods.vintagestory.at/hudui) and

@@ -13,51 +13,45 @@ namespace HudShelf.Essentials.Patches;
 /// Bridges <c>HudElementBlockAndEntityInfo</c> — the title + details panel
 /// that appears at the top-centre of the screen when the player looks at a
 /// block or entity — into HudShelf.
-/// </summary>
-/// <remarks>
-/// <para>
-/// <b>Compose lifecycle.</b> Unlike <c>HudHotbar</c> and <c>HudStatbar</c>
-/// which compose once when instantiated, this HUD's
-/// <c>ComposeBlockInfoHud</c> runs in the constructor (empty title /
-/// detail), every 500ms via a <c>RegisterGameTickListener</c>, on every
-/// block-under-cursor change, and on the <c>BlockChanged</c> event when
-/// the selected block is modified. An early guard inside that method
-/// skips real recompose work when title + detail haven't changed, so
-/// most invocations are cheap no-ops. Our Postfix runs after every
-/// invocation regardless; the position re-apply is idempotent.
-/// </para>
-/// <para>
-/// <b>Bounds reference.</b> The composer is reused across recomposes
-/// via <c>composer.Clear(elementBounds4)</c>, but <c>elementBounds4</c>
-/// is a fresh <c>ElementBounds</c> each call — so <c>composer.Bounds</c>
-/// itself changes on every real recompose. We don't cache the bounds
-/// reference; we re-read it every apply.
-/// </para>
-/// <para>
-/// <b>Sizing.</b> The composer is <c>FitToChildren</c> on both axes, so
-/// its OuterWidth/Height depend on the block name length and detail
-/// line count. The <c>GetBounds</c> callback re-reads at call time so
-/// HudShelf always sees the current size.
-/// </para>
-/// <para>
-/// <b>Anchor.</b> Vanilla anchors this HUD at <c>CenterTop</c> with a
+///
+/// Composition lifecycle (different from hotbar/statbar)
+/// =====================================================
+///
+/// Unlike <c>HudHotbar</c> and <c>HudStatbar</c>, which compose once when
+/// instantiated, this HUD's <c>ComposeBlockInfoHud</c> runs:
+///   * once in the constructor (with empty title/detail),
+///   * every 500 ms via a <c>RegisterGameTickListener</c>,
+///   * on every block-under-cursor change,
+///   * on a <c>BlockChanged</c> event when the selected block is modified.
+///
+/// Inside that method, an early guard <c>if (!(title == text) ||
+/// !(detail == text2))</c> skips a real re-compose when content hasn't
+/// changed — so most of those calls are cheap no-ops. Our postfix runs
+/// after every invocation regardless; the position re-apply is
+/// idempotent.
+///
+/// The composer is reused across recomposes via <c>composer.Clear(elementBounds4)</c>,
+/// but <c>elementBounds4</c> is a fresh ElementBounds each call — so
+/// <c>composer.Bounds</c> reference changes on every real recompose. We
+/// don't cache the bounds reference; we re-read it every apply.
+///
+/// Sizing
+/// ======
+///
+/// The composer is <c>FitToChildren</c> on both axes, so its OuterWidth/
+/// OuterHeight depend on block name length and detail line count. Our
+/// <c>GetBounds</c> callback re-reads at call time, so HudShelf always
+/// sees the current size.
+///
+/// Anchor
+/// ======
+///
+/// Vanilla anchors this HUD at <c>CenterTop</c> with a
 /// <c>GuiStyle.DialogToScreenPadding</c> drop. We register with
-/// <c>TopCenter</c> as the default HudShelf anchor so captured
-/// vanilla-offset values come out as small positive numbers rather
-/// than large negatives.
-/// </para>
-/// <para>
-/// <b>Why no OnRenderGUI safety-net patch.</b>
-/// <c>HudElementBlockAndEntityInfo</c> doesn't override
-/// <c>OnRenderGUI</c> — it inherits straight from <c>HudElement</c>.
-/// Harmony refuses to patch the inherited method via the derived type
-/// ("You can only patch implemented methods/constructors"). The safety
-/// net would be redundant anyway: <c>ComposeBlockInfoHud</c> fires
-/// every 500ms via Every500ms regardless of whether content changed,
-/// so <c>EnsureRegistered</c> gets its chance within the first
-/// half-second of gameplay.
-/// </para>
-/// </remarks>
+/// <c>TopCenter</c> as the default HudShelf anchor so the captured
+/// vanilla-offset values come out as small positive numbers (rather than
+/// large negatives, which they would be if we used BottomCenter).
+/// </summary>
 internal static class BlockInfoPatches
 {
     private const string ComposerKey = "blockinfohud";
@@ -68,6 +62,9 @@ internal static class BlockInfoPatches
     private static readonly ConditionalWeakTable<HudElement, object> _handles = new();
     private static bool _warnedNoComposer;
     private static bool _composersDumped;
+
+    private const int  DiagLimit = 4;
+    private static int _diagCount;
 
     public static void Configure(ShelfBridge bridge) => _bridge = bridge;
 
@@ -91,6 +88,14 @@ internal static class BlockInfoPatches
             return false;
         }
 
+        // m15c bugfix: we used to also patch OnRenderGUI as a late-registration
+        // safety net, but HudElementBlockAndEntityInfo doesn't override
+        // OnRenderGUI — it inherits straight from HudElement. Harmony refuses
+        // to patch the inherited method via the derived type ("You can only
+        // patch implemented methods/constructors"). That's fine because the
+        // safety net is redundant here: ComposeBlockInfoHud fires every 500ms
+        // via Every500ms regardless of whether content changed, so EnsureRegistered
+        // will get its chance within the first half-second of gameplay.
         var self = typeof(BlockInfoPatches);
         harmony.Patch(_composeMethod, postfix: new HarmonyMethod(self, nameof(ComposeBlockInfoHud_Postfix)));
         return true;
@@ -119,7 +124,7 @@ internal static class BlockInfoPatches
             if (EnsureRegistered(__instance, composer) &&
                 _handles.TryGetValue(__instance, out var handle))
             {
-                ApplyAndRecompose(composer, handle);
+                ApplyAndRecompose(composer, handle, callsite: "postfix");
             }
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(ComposeBlockInfoHud_Postfix), ex); }
@@ -131,16 +136,18 @@ internal static class BlockInfoPatches
         if (_bridge is null) return false;
 
         // Capture the composer's CURRENT vanilla pixel position as the
-        // default registration offset. Note: the constructor call to
+        // default registration offset. NOTE: the constructor call to
         // ComposeBlockInfoHud builds an empty (size-near-zero) composer.
         // If our first registration fires from THAT call, the captured
-        // offsets are for a tiny HUD and will be slightly off once content
-        // arrives. The TopCenter anchor minimises visible jitter:
-        // horizontally the HUD recenters as it grows, vertically the top
-        // edge stays put (matching vanilla).
+        // offsets are for a tiny HUD and will be slightly off once
+        // content arrives. The TopCenter anchor minimises the visible
+        // jitter: horizontally the HUD recenters as it grows, vertically
+        // the top edge stays put (consistent with vanilla).
         var bounds   = composer.Bounds;
         double screenW = composer.Api.Render.FrameWidth;
+        double screenH = composer.Api.Render.FrameHeight;
         double w       = bounds.OuterWidth;
+        double h       = bounds.OuterHeight;
 
         // Inverse of TryComputeAbsoluteTarget for TopCenter:
         //   absX = screenW/2 + offsetX − hudW/2  ⇒  offsetX = absX − screenW/2 + hudW/2
@@ -165,7 +172,7 @@ internal static class BlockInfoPatches
         _handles.Add(hud, handle);
         PatchLogger.Info(
             $"Registered block-info HUD (id={VanillaHudIds.BlockInfo}, " +
-            $"vanilla offsets=({offsetX:0.0},{offsetY:0.0}), size={w:0}x{bounds.OuterHeight:0}).");
+            $"vanilla offsets=({offsetX:0.0},{offsetY:0.0}), size={w:0}x{h:0}).");
         return true;
     }
 
@@ -177,24 +184,38 @@ internal static class BlockInfoPatches
             if (!_handles.TryGetValue(hud, out var handle)) return;
             var composer = GetComposer(hud);
             if (composer == null) return;
-            ApplyAndRecompose(composer, handle);
+            ApplyAndRecompose(composer, handle, callsite: "reapply");
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(ReapplyPosition), ex); }
     }
 
-    private static void ApplyAndRecompose(GuiComposer composer, object handle)
+    private static void ApplyAndRecompose(GuiComposer composer, object handle, string callsite)
     {
         if (_bridge is null) return;
-        // No inner-vs-outer math here — block info doesn't use the
-        // FlatCopy().FixedGrow() pattern. Standard recipe applies.
-        _bridge.ApplyCurrentPosition(handle, composer.Bounds);
+        var bounds = composer.Bounds;
 
-        // Block info repopulates title + detail strings every 500ms, so
-        // a brief blank from recomposing heals within half a second.
-        // Recomposing here ensures the FitToChildren sizing picks up any
-        // new content immediately at the new position.
+        double preAbsX  = bounds.absX;
+        double preAbsY  = bounds.absY;
+        double preMargX = bounds.absMarginX;
+        double preMargY = bounds.absMarginY;
+
+        // No inner-vs-outer math here — block info doesn't use
+        // FlatCopy().FixedGrow(). Apply the proven recipe directly.
+        bool applied = _bridge.ApplyCurrentPosition(handle, bounds);
+
         composer.Composed = false;
         composer.Compose();
+
+        if (_diagCount < DiagLimit)
+        {
+            _diagCount++;
+            PatchLogger.Debug(
+                $"DIAG blockinfo {callsite} #{_diagCount}: applied={applied} " +
+                $"pre absX/Y=({preAbsX:0},{preAbsY:0}) absMargin=({preMargX:0.0},{preMargY:0.0}) " +
+                $"post absX/Y=({bounds.absX:0},{bounds.absY:0}) " +
+                $"fixedX/Y=({bounds.fixedX:0.00},{bounds.fixedY:0.00}) " +
+                $"Outer={bounds.OuterWidth:0}x{bounds.OuterHeight:0}");
+        }
     }
 
     // ---- housekeeping ------------------------------------------------------
@@ -213,7 +234,7 @@ internal static class BlockInfoPatches
         _composersDumped = true;
         try
         {
-            PatchLogger.Info(
+            PatchLogger.Debug(
                 $"BlockInfo Composers keys: [{SafeKeys(hud)}]. " +
                 $"SingleComposer={(hud.SingleComposer is null ? "null" : "ok")}.");
         }

@@ -13,75 +13,107 @@ namespace HudShelf.Essentials.Patches;
 /// <summary>
 /// Bridges <c>HudDialogChat</c> — the bottom-left chat panel (tabs +
 /// scrolling message history + input box) — into HudShelf.
-/// </summary>
-/// <remarks>
-/// <para>
-/// <b>Multi-composer lockstep.</b> Unlike every other vanilla HUD,
-/// chat is composed across multiple composers that must move together:
-/// <list type="bullet">
-///   <item>
-///     <c>Composers["chat"]</c> — the main frame: tabs at top, input
-///     box at bottom, scrollbar on the right. Anchored at LeftBottom
-///     with <c>(DialogToScreenPadding, -bottomOffset)</c>.
-///   </item>
-///   <item>
-///     <c>Composers["chat-group-{groupId}"]</c> — one per chat group
+///
+/// Architecture (multi-composer lockstep)
+/// ======================================
+///
+/// Unlike every other HUD we've patched so far, chat is composed across
+/// MULTIPLE composers that must move together:
+///
+///   * <c>Composers["chat"]</c> — the main frame: tabs at top, input box
+///     at bottom, scrollbar on the right, background overlay. Anchored
+///     at <c>LeftBottom</c> with <c>(DialogToScreenPadding, -bottomOffset)</c>.
+///   * <c>Composers["chat-group-{groupId}"]</c> — one per chat group
 ///     (general, damagelog, infolog, serverinfo, plus one per player
-///     group). Each holds the scrolling message history for that
-///     group, sized to fit inside the main frame above the input box.
-///   </item>
-/// </list>
-/// The user perceives these as one chat window. Only the active tab's
-/// history is visible at a time, but all share the same screen
-/// position. Moving just the main frame would leave the history text
-/// stranded at the vanilla bottom-left, so we move every composer in
-/// the dialog in lockstep.
-/// </para>
-/// <para>
-/// <b>Per-Postfix delta capture.</b> <c>ComposeChatGuis</c> starts with
-/// <c>ClearComposers()</c> and rebuilds every composer at its vanilla
-/// position, so the brief moment between vanilla's rebuild and our
-/// Postfix writes is a clean snapshot of the vanilla layout. We
-/// capture <c>(history.absX − main.absX, history.absY − main.absY)</c>
-/// at the top of every Postfix, before we touch anything. We don't
-/// cache the deltas across recomposes — they technically depend on
-/// GUI scale and on the user's <c>/chatsize</c> setting, and
-/// re-measuring per Postfix is essentially free.
-/// </para>
-/// <para>
-/// <b>Recompose triggers.</b> <c>ComposeChatGuis</c> is called from
-/// the constructor, from <c>/chatc</c> and <c>/chatsize</c> commands,
-/// and from server packets that announce player-group changes. All
-/// flow through a single private method, so a single Postfix covers
-/// every recompose.
-/// </para>
-/// <para>
-/// <b>Anchor naming.</b> Vanilla uses <c>EnumDialogArea.LeftBottom</c>;
-/// HudShelf uses <c>HudAnchor.BottomLeft</c>. Pass the HudShelf name
-/// — same trap as TopRight vs RightTop on the coords HUD.
-/// </para>
-/// <para>
-/// <b>Composer access.</b> <c>SingleComposer</c> is null for chat — it
-/// uses the <c>Composers</c> dict. The <c>DlgComposers</c> type
-/// supports both the string indexer and <c>IEnumerable&lt;KVP&gt;</c>,
-/// so we use both directly without reflection.
-/// </para>
-/// <para>
-/// <b>No composer.Compose() in the apply path.</b> Same rationale as
-/// the other patches, plus an extra concern: the chat input box is a
-/// <c>GuiElementEditableTextBase</c> family element. Recomposing while
-/// the user is mid-typing risks blanking the buffer.
-/// </para>
-/// </remarks>
+///     group). Each holds the scrolling message history (rich text)
+///     for that group. Anchored at <c>LeftBottom</c> with offset
+///     <c>(DialogToScreenPadding, -(bottomOffset + chatInputHeight + 3·verPadding))</c>
+///     — that's ~34 logical pixels above the main frame's bottom, so
+///     the history sits above the input.
+///
+/// The user perceives these as ONE chat window. Only the active tab's
+/// history composer is visible at a time, but they all share the same
+/// screen position. To make the chat draggable through HudShelf, we
+/// have to move all of them in lockstep — moving just the "chat" frame
+/// would leave the history text behind at the vanilla bottom-left.
+///
+/// Per-composer delta capture (every Postfix, not cached)
+/// ======================================================
+///
+/// <c>ComposeChatGuis</c> starts with <c>ClearComposers()</c> and
+/// rebuilds every composer at vanilla positions. So our Postfix runs
+/// at a clean state: all composers exist, all are at their vanilla
+/// LeftBottom-anchored positions. We capture the deltas
+/// <c>(historyComposer.absX - mainComposer.absX, historyComposer.absY - mainComposer.absY)</c>
+/// at the START of the Postfix, BEFORE we apply any of our own writes,
+/// so the relative positions are still vanilla.
+///
+/// We don't cache the deltas across Postfix calls — they technically
+/// depend on GUI scale (via the <c>chatInputHeight + 3·verPadding</c>
+/// constant times scale). The user can change scale or chat size mid-
+/// session via <c>/chatsize</c>, which triggers a fresh ComposeChatGuis;
+/// re-measuring each time costs essentially nothing and avoids a stale-
+/// cache bug class.
+///
+/// <c>ComposeChatGuis</c> call sites (all hit our Postfix)
+/// ======================================================
+///
+/// 6 call sites in the 1.22.0 decompile:
+///   1. Constructor (initial compose on dialog construction)
+///   2. <c>/chatc</c> command — manual recompose
+///   3. <c>/chatsize</c> command — resize chat window
+///   4. <c>HandlePlayerGroupPacket</c> — server announced a new/changed
+///      player group, recompose to include per-group history composer
+///   5-6. Two more in command handlers / event paths
+///
+/// All flow through a single private method (<c>ComposeChatGuis</c>),
+/// so a single Postfix covers them all.
+///
+/// Anchor naming
+/// =============
+///
+/// Vanilla uses <c>EnumDialogArea.LeftBottom</c>. HudShelf uses
+/// <c>HudAnchor.BottomLeft</c> (HudShelf's enum is verticalHorizontal,
+/// vanilla's is horizontalVertical — same corner, inverted word order,
+/// same m16b trap we hit on coords). The mapping is confirmed in
+/// <c>HudShelfExtensions.ToDialogArea</c>:
+/// <c>BottomLeft → LeftBottom</c>.
+///
+/// Composer access
+/// ===============
+///
+/// <c>SingleComposer</c> is null for HudDialogChat — it uses the
+/// <c>Composers</c> dict. The <c>DlgComposers</c> type DOES support
+/// the <c>this[string]</c> indexer (used safely in
+/// <c>BlockInfoPatches.GetComposer</c>) AND <c>IEnumerable&lt;KVP&gt;</c>
+/// (used safely in <c>BlockInfoPatches.SafeKeys</c>). So we can use
+/// both patterns directly without the heavy reflection fallback from
+/// <c>SanityGearPatches.LookupHotbarComposer</c>.
+///
+/// Why no <c>composer.Compose()</c> in the apply path
+/// ==================================================
+///
+/// Same rationale as coords, statbars, and minimap: <c>CalcWorldBounds</c>
+/// alone moves the bound; element rendering reads <c>renderX/Y</c> each
+/// frame. The chat input + scrollbar + tabs + rich-text history all
+/// follow via the parent chain. Calling <c>Compose()</c> would risk
+/// blanking the input text the user is mid-typing (the
+/// <c>GuiElementEditableTextBase</c> family caches state similar to
+/// the statbar issue from the handoff).
+/// </summary>
 internal static class ChatPatches
 {
-    private const string MainComposerKey  = "chat";
-    private const string HistoryKeyPrefix = "chat-group-";
+    private const string MainComposerKey      = "chat";
+    private const string HistoryKeyPrefix     = "chat-group-";
 
     private static ShelfBridge? _bridge;
     private static MethodInfo?  _composeMethod;
 
     private static readonly ConditionalWeakTable<GuiDialog, object> _handles = new();
+    private const int  DiagLimit = 4;
+    private static int _diagCount;
+
+    /// <summary>One-shot guard for the Composers-key diagnostic dump.</summary>
     private static bool _composersDumped;
 
     public static void Configure(ShelfBridge bridge) => _bridge = bridge;
@@ -123,23 +155,29 @@ internal static class ChatPatches
                 // Vanilla just ran ComposeChatGuis and the dict is missing
                 // the "chat" key — that would be a fundamental change to
                 // the chat dialog. Log loudly so a future VS update that
-                // renames it shows up plainly.
+                // renames it shows up in the log instead of being a
+                // silent "chat won't move" bug.
                 PatchLogger.Info(
                     "Chat ComposeChatGuis_Postfix: Composers['chat'] missing after vanilla compose. " +
                     "Chat repositioning will not apply. Has the composer key changed in this VS version?");
                 return;
             }
 
-            // Enumerate history composers BEFORE we touch the main — we
-            // need their vanilla absX/Y to compute the per-history deltas,
-            // and once we apply our recipe to main the bounds tree will
-            // be in flux.
+            // Enumerate history composers BEFORE we touch the main —
+            // we need their vanilla absX/absY to compute the per-history
+            // deltas, and once we apply our recipe to main, the visual
+            // layout of the bounds tree will be in flux.
             var histories = SnapshotHistoryComposers(__instance);
 
+            // Pre-state for the main composer is also pre-our-writes.
+            // The deltas below are LeftBottom-anchored vanilla numbers
+            // and they're STATIC across recomposes (depend only on
+            // bottomOffset, chatInputHeight, verPadding — all const at
+            // vanilla compose time), so we can use them safely.
             double mainVanillaAbsX = main.Bounds.absX;
             double mainVanillaAbsY = main.Bounds.absY;
             var deltas = new List<(GuiComposer composer, double dx, double dy)>(histories.Count);
-            foreach (var (_, history) in histories)
+            foreach (var (key, history) in histories)
             {
                 deltas.Add((
                     history,
@@ -153,7 +191,7 @@ internal static class ChatPatches
             if (!_handles.TryGetValue(__instance, out var handle))
                 return;
 
-            // Apply target to the main composer first — this is the
+            // Apply target to main composer first — this is the
             // reference position for everything else.
             if (!_bridge.TryComputeAbsoluteTarget(handle, main.Bounds.OuterWidth, main.Bounds.OuterHeight,
                 out double mainTargetX, out double mainTargetY))
@@ -164,12 +202,24 @@ internal static class ChatPatches
             ApplyToBounds(main.Bounds, mainTargetX, mainTargetY);
 
             // Then move every history composer by the same delta it had
-            // from main in the vanilla layout. Each history bound has its
-            // own absMargin, so we re-derive fixedX/Y per composer using
-            // the standard recipe.
+            // from main in the vanilla layout. Each history bound has
+            // its own absMargin (since LeftBottom-anchored bounds with
+            // different heights → different absMarginY), so we re-derive
+            // fixedX/Y per composer using the standard recipe.
             foreach (var (composer, dx, dy) in deltas)
             {
                 ApplyToBounds(composer.Bounds, mainTargetX + dx, mainTargetY + dy);
+            }
+
+            if (_diagCount < DiagLimit)
+            {
+                _diagCount++;
+                PatchLogger.Debug(
+                    $"DIAG chat postfix #{_diagCount}: " +
+                    $"main vanilla=({mainVanillaAbsX:0},{mainVanillaAbsY:0}) → target=({mainTargetX:0},{mainTargetY:0}) " +
+                    $"size={main.Bounds.OuterWidth:0}x{main.Bounds.OuterHeight:0} " +
+                    $"histories={histories.Count} " +
+                    $"first-history-delta=({(deltas.Count > 0 ? deltas[0].dx : 0):0.0},{(deltas.Count > 0 ? deltas[0].dy : 0):0.0})");
             }
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(ComposeChatGuis_Postfix), ex); }
@@ -190,8 +240,10 @@ internal static class ChatPatches
         // (HudShelf naming; vanilla's anchor is EnumDialogArea.LeftBottom):
         //   absX = 0      + offsetX − 0  ⇒  offsetX = absX
         //   absY = screenH + offsetY − h ⇒  offsetY = absY − screenH + h
-        // At default chat size + 1.5× scale on a 3840×2100 screen this
-        // captures roughly (15, −150).
+        // At default chat size + 1.5× scale on a 3840×2100 screen, this
+        // captures roughly (30, -150): small offsetX from the screen-edge
+        // pad, small negative offsetY because the chat is just above the
+        // screen bottom by `bottomOffset*scale`.
         double offsetX = bounds.renderX;
         double offsetY = bounds.renderY - screenH + h;
 
@@ -219,11 +271,16 @@ internal static class ChatPatches
 
     private static void ReapplyPosition(GuiDialog hud)
     {
-        // The HudShelf drag-callback path. The relative layout of main vs
-        // history composers is static across recomposes, so we measure
-        // deltas relative to main's CURRENT position (which is likely our
-        // previous-applied position, not vanilla). That's fine — the
-        // delta is layout-invariant.
+        // When the user drops a drag in HudShelf edit mode, this callback
+        // fires. We don't have the captured deltas from the latest
+        // ComposeChatGuis here, but the relative layout of main vs.
+        // history composers is static across recomposes (set entirely by
+        // vanilla constants in ComposeChatGuis), so we can re-measure
+        // them in-flight: each history bound's absMargin reflects its
+        // LeftBottom-anchored position relative to screen, and the
+        // delta computation works on absX even AFTER our previous
+        // position write (because absX is just whatever the latest
+        // CalcWorldBounds produced).
         try
         {
             if (_bridge is null) return;
@@ -236,6 +293,9 @@ internal static class ChatPatches
                 out double mainTargetX, out double mainTargetY)) return;
 
             var histories = SnapshotHistoryComposers(hud);
+            // Capture deltas RELATIVE TO MAIN'S CURRENT position (which
+            // may already be our previous-applied position, not vanilla).
+            // The delta is layout-invariant, so this is still correct.
             double mainAbsX = main.Bounds.absX;
             double mainAbsY = main.Bounds.absY;
             var deltas = histories.Select(h =>
@@ -254,8 +314,9 @@ internal static class ChatPatches
     /// Standard recipe applied directly: sets <c>Alignment=None</c>,
     /// zeros <c>fixedOffsetX/Y</c>, writes <c>fixedX/Y</c> adjusted by
     /// <c>absMargin</c>, runs <c>CalcWorldBounds</c>. Reused per
-    /// composer so each uses its own absMargin (which differs per
-    /// composer because their heights differ even at the same anchor).
+    /// composer so each one uses its OWN <c>absMargin</c> (which
+    /// differs per composer because their heights differ even with
+    /// the same LeftBottom anchor).
     /// </summary>
     private static void ApplyToBounds(ElementBounds bounds, double targetAbsX, double targetAbsY)
     {
@@ -272,12 +333,24 @@ internal static class ChatPatches
         bounds.CalcWorldBounds();
     }
 
+    /// <summary>
+    /// Returns the main "chat" composer or null. Uses <c>DlgComposers</c>'s
+    /// string indexer wrapped in try/catch so a missing key returns null
+    /// rather than throwing (the same defensive pattern as
+    /// <c>BlockInfoPatches.GetComposer</c>).
+    /// </summary>
     private static GuiComposer? TryGetMain(GuiDialog hud)
     {
         try { return hud.Composers?[MainComposerKey]; }
         catch { return null; }
     }
 
+    /// <summary>
+    /// Returns every <c>chat-group-*</c> composer in a stable list so
+    /// callers can iterate without holding the dict's enumerator open
+    /// (which would matter if vanilla mutated it mid-iteration — paranoid
+    /// but cheap).
+    /// </summary>
     private static List<(string key, GuiComposer composer)> SnapshotHistoryComposers(GuiDialog hud)
     {
         var result = new List<(string, GuiComposer)>();
@@ -306,7 +379,7 @@ internal static class ChatPatches
         try
         {
             var keys = string.Join(", ", hud.Composers.Select(kvp => kvp.Key));
-            PatchLogger.Info($"Chat Composers keys: [{keys}]. SingleComposer={(hud.SingleComposer is null ? "null" : "ok")}.");
+            PatchLogger.Debug($"Chat Composers keys: [{keys}]. SingleComposer={(hud.SingleComposer is null ? "null" : "ok")}.");
         }
         catch (Exception ex) { PatchLogger.Warn("DumpComposerKeysOnce(chat)", ex); }
     }
@@ -314,6 +387,7 @@ internal static class ChatPatches
     public static void Dispose()
     {
         try { _handles.Clear(); } catch { /* best-effort cleanup */ }
+        _diagCount       = 0;
         _composersDumped = false;
         _composeMethod   = null;
         _bridge          = null;

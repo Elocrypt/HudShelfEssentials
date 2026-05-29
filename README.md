@@ -73,12 +73,51 @@ stored position whenever the minimap re-opens. Use edit mode to
 reposition the minimap instead. The override is logged once on first
 registration.
 
+## Configuration
+
+A client config is written to `ModConfig/hudshelfessentials.json` on
+first run with default values. Changes take effect on the next game
+start (the config is read once at startup).
+
+- `StandaloneBars` (bool, default `true`) — when HudUI 1.1.1+ is
+  installed, splits HudUI's edge bars (health, saturation, oxygen,
+  temporal stability, thirst) out of the hotbar cluster into individual
+  draggable dialogs. Set to `false` to keep them in the cluster. No
+  effect when HudUI is absent or older than 1.1.1.
+- `PersistDialogPositions` (bool, default `true`) — remembers the
+  position of moveable, title-bar-draggable dialogs (inventory,
+  character sheet, chests, crafting tables, looted entities, etc.)
+  across sessions, stored in `ModConfig/hudshelfessentials-dialogs.json`.
+  Set to `false` to skip the dialog-persistence patches entirely and use
+  vanilla positions each open.
+- `CascadeWrapDirection` (`Left` or `Right`, default `Left`) — direction
+  the spawn-style dialog cascade (below) wraps into new columns. `Left`
+  suits ultrawide setups where the anchor sits toward screen-right;
+  `Right` mirrors it for anchors on the left.
+
+### Dialog cascade behavior
+
+Dialogs without a hotkey toggle — chests, crafting tables, looted
+entity inventories, and similar interaction-spawned windows — share a
+single saved position per type, used as an **anchor**. The first one
+opens at the anchor; each additional one of the same type opens
+directly below the previous, like a stack of bags. When the next slot
+would run off the bottom of the screen the whole column slides up to
+make room, and once a column is full it wraps to a new column in the
+`CascadeWrapDirection`. Closing a dialog compacts the column so it never
+leaves a gap. Only the anchor's true (un-shifted) position is ever saved
+back, so the remembered spot doesn't drift no matter which one you
+close. Hotkey-toggleable dialogs (inventory, character sheet, etc.) are
+not cascaded — each simply reopens where you last left it.
+
 ## Compatibility
 
 <!-- COMPATIBILITY (hand-maintained - do not auto-overwrite) -->
-- Vintage Story 1.22.*
+- Vintage Story 1.22.0+
 - [HudShelf](https://mods.vintagestory.at/hudshelf) — required
 - Client-side only
+- Built against .NET 10 / C# 12 (build-from-source requirement; the
+  shipped build runs on the runtime bundled with Vintage Story)
 <!-- /COMPATIBILITY -->
 
 ### Tested with
@@ -89,6 +128,8 @@ MobsRadar,
 HydrateOrDiedrate.
 
 ## Building from source
+
+Requires the **.NET 10 SDK** (the project targets .NET 10 / C# 12).
 
 1. Set the `VINTAGE_STORY` environment variable to your VS install dir
    (the directory containing `VintagestoryAPI.dll`):
@@ -102,7 +143,7 @@ HydrateOrDiedrate.
 ## Troubleshooting
 
 **Nothing drags.** Confirm HudShelf is installed. The client log will
-show `HudShelfEssentials 0.2.0 starting` followed by either
+show `HudShelfEssentials build v0.4.0 starting` followed by either
 `Active. Draggable elements: …` (working) or
 `HudShelf library not detected` (HudShelf missing or failed to load).
 

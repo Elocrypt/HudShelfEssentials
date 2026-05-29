@@ -1,8 +1,10 @@
 using System;
 using HarmonyLib;
 using HudShelf.Essentials.Bridge;
+using HudShelf.Essentials.Config;
 using HudShelf.Essentials.HudUI;
 using HudShelf.Essentials.Patches;
+using HudShelf.Essentials.Persistence;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 
@@ -16,10 +18,11 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
     private const string HarmonyId = "hudshelfessentials.harmony";
 
     /// <summary>Build identifier — bump on every handoff so logs identify the build.</summary>
-    private const string BuildTag = "v0.3.0";
+    private const string BuildTag = "v0.4.0";
 
     private Harmony?     _harmony;
     private ShelfBridge? _bridge;
+    private DialogPositionStore? _dialogStore;
 
     public override bool ShouldLoad(EnumAppSide side) => side == EnumAppSide.Client;
 
@@ -27,6 +30,8 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
     {
         PatchLogger.Init(capi.Logger);
         PatchLogger.Info($"HudShelfEssentials build {BuildTag} starting.");
+
+        var config = HudShelfEssentialsConfig.LoadOrCreate(capi);
 
         _bridge = new ShelfBridge(capi);
         if (!_bridge.TryInit())
@@ -66,11 +71,33 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         {
             HudUIHotbarPatches.Configure(_bridge);
             HudUIBlockInfoPatches.Configure(_bridge);
+            if (config.StandaloneBars)
+            {
+                HudUIStandaloneBarPatches.Configure(_bridge, capi);
+                PatchLogger.Info("Config: StandaloneBars=true — HudUI edge bars will be split out of the cluster into individual draggables.");
+            }
+            else
+            {
+                PatchLogger.Info("Config: StandaloneBars=false — HudUI edge bars stay in the hotbar cluster.");
+            }
         }
         SanityGearPatches.Configure(_bridge);
         CoordsPatches.Configure(_bridge);
         MinimapPatches.Configure(_bridge);
         ChatPatches.Configure(_bridge);
+
+        if (config.PersistDialogPositions)
+        {
+            _dialogStore = new DialogPositionStore(capi);
+            DialogPositionPatches.Configure(_dialogStore, config.CascadeWrapDirection);
+            PatchLogger.Info(
+                $"Config: PersistDialogPositions=true — moveable dialogs will remember their positions. " +
+                $"CascadeWrapDirection={config.CascadeWrapDirection}.");
+        }
+        else
+        {
+            PatchLogger.Info("Config: PersistDialogPositions=false — moveable dialogs use vanilla defaults each open.");
+        }
 
         _harmony = new Harmony(HarmonyId);
 
@@ -89,6 +116,7 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         bool blockInfoOk   = false;
         bool hudUiHotbarOk = false;
         bool hudUiBlockOk  = false;
+        bool hudUiBarsOk   = false;
 
         if (!hudUiActive)
         {
@@ -98,18 +126,37 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         }
         else
         {
-            hudUiHotbarOk = TryApply(nameof(HudUIHotbarPatches),    () => HudUIHotbarPatches.TryApply(_harmony));
-            hudUiBlockOk  = TryApply(nameof(HudUIBlockInfoPatches), () => HudUIBlockInfoPatches.TryApply(_harmony));
+            hudUiHotbarOk = TryApply(nameof(HudUIHotbarPatches),       () => HudUIHotbarPatches.TryApply(_harmony));
+            hudUiBlockOk  = TryApply(nameof(HudUIBlockInfoPatches),    () => HudUIBlockInfoPatches.TryApply(_harmony));
+
+            if (config.StandaloneBars)
+            {
+                hudUiBarsOk = TryApply(nameof(HudUIStandaloneBarPatches),
+                                       () => HudUIStandaloneBarPatches.TryApply(_harmony));
+
+                // Once patches are in place, rehome the bars HudUI already
+                // registered during its earlier StartClientSide. The AddBar
+                // prefix handles any dynamic registrations that come later
+                // (oxygen).
+                if (hudUiBarsOk)
+                {
+                    try { HudUIStandaloneBarPatches.DoInitialRehome(); }
+                    catch (Exception ex) { PatchLogger.Warn("HudUIStandaloneBarPatches.DoInitialRehome", ex); }
+                }
+            }
         }
 
         bool gearOk    = TryApply(nameof(SanityGearPatches), () => SanityGearPatches.TryApply(_harmony));
         bool coordsOk  = TryApply(nameof(CoordsPatches),     () => CoordsPatches.TryApply(_harmony));
         bool minimapOk = TryApply(nameof(MinimapPatches),    () => MinimapPatches.TryApply(_harmony));
         bool chatOk    = TryApply(nameof(ChatPatches),       () => ChatPatches.TryApply(_harmony));
+        bool dialogPosOk = config.PersistDialogPositions
+    && TryApply(nameof(DialogPositionPatches), () => DialogPositionPatches.TryApply(_harmony));
 
         bool anyActive = hotbarOk || statbarOk || blockInfoOk
-                      || hudUiHotbarOk || hudUiBlockOk
-                      || gearOk || coordsOk || minimapOk || chatOk;
+                      || hudUiHotbarOk || hudUiBlockOk || hudUiBarsOk
+                      || gearOk || coordsOk || minimapOk || chatOk 
+                      || dialogPosOk;
 
         if (anyActive)
         {
@@ -119,10 +166,12 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
                 blockInfoOk   ? "block-info"       : null,
                 hudUiHotbarOk ? "hudui-hotbar"     : null,
                 hudUiBlockOk  ? "hudui-block-info" : null,
+                hudUiBarsOk   ? "hudui-bars"       : null,
                 gearOk        ? "sanity-gear"      : null,
                 coordsOk      ? "coords"           : null,
                 minimapOk     ? "minimap"          : null,
-                chatOk        ? "chat"             : null)
+                chatOk        ? "chat"             : null,
+                dialogPosOk   ? "dialog-positions" : null)
                 .Trim(' ', ',');
             var dragNote = hitTesterOk
                 ? "with HitTester fallback"
@@ -152,13 +201,15 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
 
     public override void Dispose()
     {
-        try { SanityGearPatches.Dispose();     } catch { /* best-effort cleanup */ }
-        try { CoordsPatches.Dispose();         } catch { /* best-effort cleanup */ }
-        try { MinimapPatches.Dispose();        } catch { /* best-effort cleanup */ }
-        try { ChatPatches.Dispose();           } catch { /* best-effort cleanup */ }
-        try { HudUIHotbarPatches.Dispose();    } catch { /* best-effort cleanup */ }
-        try { HudUIBlockInfoPatches.Dispose(); } catch { /* best-effort cleanup */ }
-        try { HudUIBridge.Dispose();           } catch { /* best-effort cleanup */ }
+        try { SanityGearPatches.Dispose();          } catch { /* best-effort cleanup */ }
+        try { CoordsPatches.Dispose();              } catch { /* best-effort cleanup */ }
+        try { MinimapPatches.Dispose();             } catch { /* best-effort cleanup */ }
+        try { ChatPatches.Dispose();                } catch { /* best-effort cleanup */ }
+        try { HudUIHotbarPatches.Dispose();         } catch { /* best-effort cleanup */ }
+        try { HudUIBlockInfoPatches.Dispose();      } catch { /* best-effort cleanup */ }
+        try { HudUIStandaloneBarPatches.Dispose();  } catch { /* best-effort cleanup */ }
+        try { HudUIBridge.Dispose();                } catch { /* best-effort cleanup */ }
+        try { DialogPositionPatches.Dispose();      } catch { /* best-effort cleanup */ }
         try { _harmony?.UnpatchAll(HarmonyId); }
         catch { /* best-effort cleanup */ }
         _harmony = null;

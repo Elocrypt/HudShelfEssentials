@@ -38,6 +38,10 @@
       <HintPath>$(VintageStoryDir)/Lib/cairo-sharp.dll</HintPath>
       <Private>false</Private>
     </Reference>
+	<Reference Include="Newtonsoft">
+      <HintPath>$(VintageStoryDir)/Lib/Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <!-- HudShelf is a soft dependency: we reach into it via reflection through ShelfBridge.
          No direct assembly reference so we don't crash if it's missing. -->
     <!-- VSEssentials and VSSurvivalMod intentionally omitted: all patching targets are
