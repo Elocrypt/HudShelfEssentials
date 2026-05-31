@@ -75,9 +75,10 @@ registration.
 
 ## Configuration
 
-A client config is written to `ModConfig/hudshelfessentials.json` on
-first run with default values. Changes take effect on the next game
-start (the config is read once at startup).
+A client config is written to
+`ModConfig/hudshelfessentials/hudshelfessentials.json` on first run with
+default values. Changes take effect on the next game start (the config is
+read once at startup).
 
 - `StandaloneBars` (bool, default `true`) — when HudUI 1.1.1+ is
   installed, splits HudUI's edge bars (health, saturation, oxygen,
@@ -87,13 +88,27 @@ start (the config is read once at startup).
 - `PersistDialogPositions` (bool, default `true`) — remembers the
   position of moveable, title-bar-draggable dialogs (inventory,
   character sheet, chests, crafting tables, looted entities, etc.)
-  across sessions, stored in `ModConfig/hudshelfessentials-dialogs.json`.
-  Set to `false` to skip the dialog-persistence patches entirely and use
-  vanilla positions each open.
+  across sessions, stored in
+  `ModConfig/hudshelfessentials/hudshelfessentials-dialogs.json`. Set to
+  `false` to skip the dialog-persistence patches entirely and use vanilla
+  positions each open. This is the master switch — off means everything
+  below it is inactive too.
+- `CascadeBlockDialogs` (bool, default `true`) — controls only the
+  block-dialog cascade (chests, crafting tables, looted entities). Set to
+  `false` to leave those windows completely vanilla — they open where the
+  game puts them and don't remember a position — while hotkey-toggleable
+  windows (inventory, character sheet, etc.) still persist. Use this if
+  you want your inventory to stay put but don't want chests auto-arranged.
+- `MaxConcurrentBlockDialogs` (int, default `0` = unlimited) — optional
+  ceiling on how many block dialogs of one type can be open at once.
+  Above `0`, opening one more auto-closes the oldest of that type. Left at
+  `0`, the cascade just keeps packing and the viewport clamp keeps every
+  window reachable.
 - `CascadeWrapDirection` (`Left` or `Right`, default `Left`) — direction
   the spawn-style dialog cascade (below) wraps into new columns. `Left`
   suits ultrawide setups where the anchor sits toward screen-right;
-  `Right` mirrors it for anchors on the left.
+  `Right` mirrors it for anchors on the left. No effect when
+  `CascadeBlockDialogs` is `false`.
 
 ### Dialog cascade behavior
 
@@ -101,14 +116,25 @@ Dialogs without a hotkey toggle — chests, crafting tables, looted
 entity inventories, and similar interaction-spawned windows — share a
 single saved position per type, used as an **anchor**. The first one
 opens at the anchor; each additional one of the same type opens
-directly below the previous, like a stack of bags. When the next slot
-would run off the bottom of the screen the whole column slides up to
-make room, and once a column is full it wraps to a new column in the
-`CascadeWrapDirection`. Closing a dialog compacts the column so it never
-leaves a gap. Only the anchor's true (un-shifted) position is ever saved
-back, so the remembered spot doesn't drift no matter which one you
-close. Hotkey-toggleable dialogs (inventory, character sheet, etc.) are
+directly below the previous, like a stack of bags, stacked by each
+window's own height so mixed sizes (chest, trunk, vessel) pack flush
+without overlap. When a column would run off the bottom of the screen it
+slides up to make room, then wraps to a new column in the
+`CascadeWrapDirection`. If you open more windows than physically fit, row
+gaps tighten and, past that, the surplus is clamped to the screen edge
+(overlapping but still reachable) rather than disappearing off-screen.
+Closing a dialog compacts the column so it never leaves a gap. Only the
+anchor's true (un-shifted) position is ever saved back, so the
+remembered spot doesn't drift no matter which one you close. On a
+brand-new config the first batch anchors at wherever the first window
+opens, so it arranges cleanly even before you've placed an anchor by
+hand. Hotkey-toggleable dialogs (inventory, character sheet, etc.) are
 not cascaded — each simply reopens where you last left it.
+
+To turn the cascade off entirely (leaving block windows vanilla) set
+`CascadeBlockDialogs` to `false`; to disable position memory for
+*everything* including the inventory, set `PersistDialogPositions` to
+`false`.
 
 Note: while **Immersive Mouse Mode** is enabled, position memory stands
 down and windows open at their vanilla spots — forcing positions in that
@@ -147,7 +173,7 @@ Requires the **.NET 10 SDK** (the project targets .NET 10 / C# 12).
 ## Troubleshooting
 
 **Nothing drags.** Confirm HudShelf is installed. The client log will
-show a startup line such as `HudShelfEssentials build v0.4.1 starting`
+show a startup line such as `HudShelfEssentials build v0.5.0 starting`
 followed by either `Active. Draggable elements: …` (working) or
 `HudShelf library not detected` (HudShelf missing or failed to load).
 

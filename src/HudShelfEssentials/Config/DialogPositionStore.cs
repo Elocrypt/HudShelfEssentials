@@ -20,10 +20,16 @@ namespace HudShelf.Essentials.Persistence;
 /// Storage path
 /// ============
 ///
-/// <c>ModConfig/hudshelfessentials-dialogs.json</c>. Sits at the same
-/// level as <c>hudshelfessentials.json</c>; deliberately NOT inside the
-/// <c>hudshelf/</c> namespace folder, because this is Essentials' own
+/// <c>ModConfig/hudshelfessentials/hudshelfessentials-dialogs.json</c>.
+/// Lives in Essentials' own ModConfig subfolder, next to
+/// <c>hudshelfessentials/hudshelfessentials.json</c>, so users aren't
+/// hunting for our files among dozens of flat JSONs. Deliberately NOT
+/// inside the <c>hudshelf/</c> library folder — this is Essentials' own
 /// data and the HudShelf library does not read it.
+///
+/// Earlier builds wrote a flat <c>ModConfig/hudshelfessentials-dialogs.json</c>.
+/// The constructor relocates that into the subfolder on first run and
+/// deletes the stray flat file (see <c>LegacyFileName</c> handling).
 ///
 /// Schema
 /// ======
@@ -34,11 +40,11 @@ namespace HudShelf.Essentials.Persistence;
 ///   "dialogs": {
 ///     "inventorydialog": {
 ///       "maininventory": {
-///         "alignment":    "CenterBottom",
-///         "fixedX":       0.0,
-///         "fixedY":       0.0,
-///         "fixedOffsetX": 124.0,
-///         "fixedOffsetY": -50.0
+///         "alignment":    "None",
+///         "fixedX":       742.0,
+///         "fixedY":       560.0,
+///         "fixedOffsetX": 0.0,
+///         "fixedOffsetY": 0.0
 ///       }
 ///     },
 ///     "Vintagestory.GameContent.GuiDialogBlockEntityInventory": {
@@ -56,15 +62,23 @@ namespace HudShelf.Essentials.Persistence;
 /// Why the full bounds quintuple
 /// =============================
 ///
-/// We capture <c>Alignment</c> + <c>fixedX</c> + <c>fixedY</c> +
-/// <c>fixedOffsetX</c> + <c>fixedOffsetY</c> rather than just an (x, y)
-/// pair. The vanilla title-bar drag updates these in combinations that
-/// vary by dialog — some shift <c>fixedOffsetX/Y</c> while keeping the
-/// original <c>Alignment</c>; others rewrite <c>fixedX/Y</c> with
-/// <c>Alignment.None</c>. By round-tripping the full quintuple we
-/// preserve whatever positioning model vanilla chose, instead of forcing
-/// every restored dialog into one canonical scheme that might not match
-/// what the dialog's compose path expects on re-open.
+/// We persist <c>Alignment</c> + <c>fixedX</c> + <c>fixedY</c> +
+/// <c>fixedOffsetX</c> + <c>fixedOffsetY</c> as a unit, but the capture
+/// path (<see cref="DialogPositionPatches"/>.CaptureEntry) deliberately
+/// NORMALIZES every saved entry to an absolute position: <c>fixedX/Y</c>
+/// hold the dialog's absolute on-screen location (<c>absX/scale</c>),
+/// <c>Alignment</c> is forced to <c>None</c>, and the offsets are zeroed.
+///
+/// This normalization is load-bearing, not incidental. An earlier version
+/// kept the dialog's compose-time <c>Alignment</c> alongside the absolute
+/// <c>fixedX</c>; on restore, <c>CalcWorldBounds</c> re-added that
+/// alignment's offset on top of the already-absolute coordinate, so any
+/// dialog with a non-None compose alignment (tool-mode select, clayform
+/// mode select, freshly-placed containers) walked one alignment-offset
+/// further off-screen on every open. Storing absolute + None makes the
+/// round-trip idempotent. The <c>Alignment</c> field is retained in the
+/// schema only for forward/backward JSON compatibility and to let the
+/// restore path auto-heal legacy non-None entries — it is not a knob.
 ///
 /// Synchronous writes
 /// ==================
@@ -83,16 +97,60 @@ namespace HudShelf.Essentials.Persistence;
 /// </summary>
 internal sealed class DialogPositionStore
 {
-    private const string FileName        = "hudshelfessentials-dialogs.json";
-    private const int    CurrentVersion  = 1;
+    // Lives in its own ModConfig subfolder (alongside the main config)
+    // so users aren't hunting for our files among dozens of flat JSONs.
+    // LegacyFileName is the pre-folder flat path; the constructor migrates
+    // it into the folder on first run, then deletes the stray flat file.
+    private const string FileName       = "hudshelfessentials/hudshelfessentials-dialogs.json";
+    private const string LegacyFileName = "hudshelfessentials-dialogs.json";
+
+    // Data-format version. Bumped to 2 when capture was changed to store
+    // absolute positions with Alignment.None: v1 entries carried the
+    // dialog's compose-time alignment, which the restore path re-applied
+    // on top of an already-absolute fixedX and walked dialogs off-screen.
+    // v1 data is unreliable, so the constructor discards it on first load
+    // after update (see migration in the ctor). Positions re-save cleanly
+    // on the next dialog close.
+    private const int    CurrentVersion  = 2;
 
     private readonly ICoreClientAPI _capi;
     private          PersistedFile  _data;
+
+    // True when LoadFromDisk fell back to the pre-folder flat path, so the
+    // ctor knows to write the data into the new folder and delete the old
+    // file even if no version migration is otherwise needed.
+    private bool _loadedFromLegacyPath;
 
     public DialogPositionStore(ICoreClientAPI capi)
     {
         _capi = capi;
         _data = LoadFromDisk();
+
+        // One-shot data migration: any file written before CurrentVersion
+        // may hold drift-corrupted positions, so clear them and re-stamp.
+        // Flushed immediately (to the new folder path) so a crash before
+        // the first dialog-close doesn't re-trigger this next launch.
+        if (_data.Version < CurrentVersion)
+        {
+            int from = _data.Version;
+            _data.Dialogs.Clear();
+            _data.Version = CurrentVersion;
+            SaveToDisk();
+            PatchLogger.Info(
+                $"DialogPositionStore: migrated dialog store v{from} → v{CurrentVersion}; " +
+                $"cleared legacy dialog positions (alignment-drift fix). " +
+                $"Positions will re-save as dialogs are closed.");
+        }
+        else if (_loadedFromLegacyPath)
+        {
+            // Up-to-date data, just sitting at the old flat path — copy it
+            // into the folder without clearing anything.
+            SaveToDisk();
+        }
+
+        // Whether we relocated via clear-migration or a clean copy, remove
+        // the now-duplicate flat file so the ModConfig root stays tidy.
+        if (_loadedFromLegacyPath) DeleteLegacyFile();
     }
 
     /// <summary>
@@ -159,17 +217,14 @@ internal sealed class DialogPositionStore
 
     private PersistedFile LoadFromDisk()
     {
-        PersistedFile? file;
-        try
+        PersistedFile? file = TryLoad(FileName);
+
+        // Folder migration: nothing at the new path yet, but a pre-folder
+        // flat file may exist. Load it and flag so the ctor relocates it.
+        if (file == null)
         {
-            file = _capi.LoadModConfig<PersistedFile>(FileName);
-        }
-        catch (Exception ex)
-        {
-            // Corrupt file: log and start fresh rather than crash. The
-            // next successful save overwrites the broken JSON.
-            PatchLogger.Warn($"DialogPositionStore: load failed for {FileName}, using empty store", ex);
-            file = null;
+            file = TryLoad(LegacyFileName);
+            if (file != null) _loadedFromLegacyPath = true;
         }
 
         if (file == null)
@@ -177,10 +232,49 @@ internal sealed class DialogPositionStore
             return new PersistedFile { Version = CurrentVersion, Dialogs = new() };
         }
 
-        // Forward-compatible: unknown version is read as-is. We'll add
-        // explicit migration paths here if/when the schema changes.
+        // Forward-compatible: unknown version is read as-is. The ctor
+        // handles data-version migration; here we only normalize nulls.
         file.Dialogs ??= new Dictionary<string, Dictionary<string, DialogPositionEntry>>();
         return file;
+    }
+
+    private PersistedFile? TryLoad(string path)
+    {
+        try
+        {
+            return _capi.LoadModConfig<PersistedFile>(path);
+        }
+        catch (Exception ex)
+        {
+            // Corrupt file: log and treat as absent rather than crash. The
+            // next successful save overwrites the broken JSON.
+            PatchLogger.Warn($"DialogPositionStore: load failed for {path}, ignoring", ex);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Delete the pre-folder flat <c>ModConfig/hudshelfessentials-dialogs.json</c>
+    /// after its contents have been relocated into the subfolder, so the
+    /// ModConfig root doesn't keep a stale duplicate. Best-effort: any
+    /// failure (file locked, already gone) is logged and ignored.
+    /// </summary>
+    private static void DeleteLegacyFile()
+    {
+        try
+        {
+            var path = System.IO.Path.Combine(
+                Vintagestory.API.Config.GamePaths.ModConfig, LegacyFileName);
+            if (System.IO.File.Exists(path))
+            {
+                System.IO.File.Delete(path);
+                PatchLogger.Info($"DialogPositionStore: relocated into hudshelfessentials/ and removed legacy {LegacyFileName}.");
+            }
+        }
+        catch (Exception ex)
+        {
+            PatchLogger.Warn("DialogPositionStore: could not delete legacy dialog file (non-fatal)", ex);
+        }
     }
 
     private void SaveToDisk()

@@ -80,27 +80,35 @@ namespace HudShelf.Essentials.Patches;
 ///     several open at the same time. The saved position becomes an
 ///     ANCHOR: the first instance opens there; simultaneously-open
 ///     siblings cascade as a vertical column WoW-bag style. Each new
-///     dialog opens directly below the previous one. When the next
-///     slot would overflow the bottom edge of the screen, the WHOLE
-///     column shifts upward so the new slot fits at the bottom (the
-///     dialogs above visually slide up to make room). Only once a
-///     column is full — i.e. it already holds the maximum slots that
-///     fit in the screen height — does the next dialog wrap to a new
-///     column, in the direction configured by
+///     dialog stacks directly below the previous one using its OWN
+///     measured height, so a column of differently-sized dialogs
+///     (chest, trunk, vessel) packs flush — no overlap, no gaps. When
+///     the next dialog wouldn't fit in the screen height, the cascade
+///     wraps to a new column (by the previous column's widest member)
+///     in the direction configured by
 ///     <c>HudShelfEssentialsConfig.CascadeWrapDirection</c> (leftward
 ///     by default, suited to ultrawide setups where the anchor lives
-///     toward screen-right). The step height is derived per-open from
-///     the composer's actual <c>OuterHeight</c> (logical pixels) so a
-///     tall chest reserves more room per slot than a small block-
-///     entity dialog.
+///     toward screen-right).
+///
+///     Three behaviors keep an over-full screen usable, in order of
+///     escalation: a column whose natural extent runs off the bottom
+///     SHIFTS UP (never past the top edge); a column still taller than
+///     the screen COMPRESSES its row gaps toward zero before anything
+///     overlaps; and as a last resort every dialog's top-left is
+///     CLAMPED into the viewport, so when there's genuinely more dialog
+///     area than screen the surplus piles at the edge — overlapping but
+///     on-screen and clickable — instead of marching off-screen. An
+///     optional <c>MaxConcurrentBlockDialogs</c> cap (off by default)
+///     instead auto-closes the oldest dialog of a type once the ceiling
+///     is reached, for players who prefer bounded clutter.
 ///
 ///     Closing a dialog COMPACTS the column: the dialog is removed
 ///     from the type's ordered live list, every later dialog re-
-///     indexes down one slot (slot 4 becomes slot 3, etc.), and the
-///     whole set is re-laid — so the column relaxes back downward when
-///     a slot frees up and never leaves a visual hole. Closing a
-///     middle slot pulls everything below it up by one; closing a
-///     dialog that had pushed the column up lets the rest settle.
+///     indexes down (slot 4 becomes slot 3, etc.), and the whole set is
+///     re-packed — so the column relaxes back when a slot frees up and
+///     never leaves a visual hole. Closing a middle dialog pulls
+///     everything below it up; closing one that had pushed the column
+///     up lets the rest settle.
 ///
 ///     Slot 0 (the anchor dialog) can be visually shifted up by the
 ///     column push, but only its TRUE (un-shifted) position is written
@@ -151,18 +159,19 @@ internal static class DialogPositionPatches
 
     // ---- Cascade state (spawn-style dialogs only) ---------------------------
     //
-    // Cascaded siblings flow vertically below the anchor (slot 0) and
-    // wrap to a new column when the next slot would overflow the
-    // screen's bottom edge. Step dimensions are derived per-open from
-    // the composer's actual laid-out OuterWidth/OuterHeight (in
-    // logical, pre-GUI-scale pixels) so the cascade matches the
-    // dialog's true on-screen footprint; the Default* constants are
-    // fallbacks only, used when bounds haven't been laid out yet.
+    // Cascaded siblings flow vertically below the anchor and wrap to a
+    // new column when the next dialog wouldn't fit in the screen height.
+    // Each dialog's footprint is measured per-layout from its own
+    // laid-out OuterWidth/OuterHeight (logical, pre-GUI-scale pixels), so
+    // mixed-size dialogs pack without overlap; the Default* constants are
+    // fallbacks only, used when a dialog's bounds haven't been laid out
+    // yet (e.g. on the very first frame of an open).
     //
-    // RowGap / ColumnGap add a small visual separation between
-    // dialogs so adjacent title bars don't touch — 6/12 logical px
-    // is enough to be visible at every reasonable GUI scale without
-    // pushing the layout off-screen on small monitors.
+    // RowGap / ColumnGap add a small visual separation between dialogs so
+    // adjacent title bars don't touch — 6/12 logical px is enough to be
+    // visible at every reasonable GUI scale without pushing the layout
+    // off-screen on small monitors. RowGap compresses toward 0 when a
+    // column is taller than the screen.
     private const double DefaultStepHeight = 200.0;
     private const double DefaultStepWidth  = 300.0;
     private const double RowGap            =   6.0;
@@ -175,6 +184,16 @@ internal static class DialogPositionPatches
     // Configure() from HudShelfEssentialsConfig.CascadeWrapDirection.
     private static CascadeWrapDirection _wrapDirection = CascadeWrapDirection.Left;
 
+    // Maximum number of spawn-style dialogs of one type allowed open at
+    // once. 0 (default) means unlimited — the cascade just keeps packing
+    // and the viewport clamp keeps everything reachable. When > 0,
+    // opening a dialog past the cap auto-closes the oldest of that type
+    // (see EnforceConcurrencyCap). Off by default because auto-closing a
+    // dialog the player explicitly opened is surprising; it's offered for
+    // players who'd rather bound the on-screen clutter. Set via
+    // Configure() from HudShelfEssentialsConfig.MaxConcurrentBlockDialogs.
+    private static int _maxConcurrent;
+
     // Ordered list of currently-open spawn-style dialogs per dialog
     // type. Index in this list IS the cascade slot — slot 0 is the
     // anchor, higher indices cascade down/across. The list is kept
@@ -184,6 +203,19 @@ internal static class DialogPositionPatches
     // entries are purged lazily so a dialog GC'd without going through
     // TryClose doesn't leak or wedge a slot.
     private static readonly Dictionary<Type, List<WeakReference<GuiDialog>>> _liveDialogs = new();
+
+    // Stable per-type cascade anchor (device px, dialog top-left). The
+    // cascade places every dialog as anchor + slotOffset, which only works
+    // if all open dialogs of a type share one base position. On fresh
+    // files there's no saved entry to snap them to, so each block dialog
+    // would otherwise keep its own scattered vanilla spawn and the column
+    // would fly apart. We instead lock in an anchor on the FIRST open of a
+    // batch (the saved store position if one exists, else that first
+    // dialog's spawn point), reuse it for the whole batch, and align each
+    // later freshly-spawned dialog's base to it before cascading. Cleared
+    // when the last dialog of a type closes; kept in sync with the store
+    // entry once one is written.
+    private static readonly Dictionary<Type, (double X, double Y)> _typeAnchor = new();
 
     // The cascade offset (logical px) currently applied to each live
     // dialog's composer bounds, so re-layout can compute an exact
@@ -195,14 +227,29 @@ internal static class DialogPositionPatches
 
     private sealed class AppliedOffset { public double DxLogical; public double DyLogical; }
 
+    // When false, spawn-style (block/interaction) dialogs are left fully
+    // vanilla — no anchor, no restore-on-open, no cascade, no write-back.
+    // Singleton dialogs (inventory, character sheet, etc.) still persist
+    // either way. Default true. Set via Configure() from
+    // HudShelfEssentialsConfig.CascadeBlockDialogs. This is a finer opt-out
+    // than PersistDialogPositions (which disables the whole patch set):
+    // keeping persistence but disabling cascade WITHOUT going vanilla would
+    // pile every chest on one saved point — strictly worse than vanilla's
+    // scatter — so "cascade off" deliberately means "spawn-style → vanilla".
+    private static bool _cascadeBlockDialogs = true;
+
     public static void Configure(
         DialogPositionStore  store,
         ICoreClientAPI       capi,
-        CascadeWrapDirection wrapDirection = CascadeWrapDirection.Left)
+        CascadeWrapDirection wrapDirection             = CascadeWrapDirection.Left,
+        int                  maxConcurrentBlockDialogs = 0,
+        bool                 cascadeBlockDialogs       = true)
     {
-        _store          = store;
-        _capi           = capi;
-        _wrapDirection  = wrapDirection;
+        _store               = store;
+        _capi                = capi;
+        _wrapDirection       = wrapDirection;
+        _maxConcurrent       = Math.Max(0, maxConcurrentBlockDialogs);
+        _cascadeBlockDialogs = cascadeBlockDialogs;
     }
 
     /// <summary>
@@ -287,6 +334,11 @@ internal static class DialogPositionPatches
             // and laid out as a cascade column in pass 2 below.
             bool isSpawnStyle = string.IsNullOrEmpty(__instance.ToggleKeyCombinationCode);
 
+            // Opt-out: with block-dialog cascade disabled, spawn-style
+            // dialogs are left fully vanilla — no restore, no anchor, no
+            // cascade. Singletons fall through and persist as normal.
+            if (isSpawnStyle && !_cascadeBlockDialogs) return;
+
             // DlgComposers iteration yields KeyValuePair<string, GuiComposer>;
             // use the property accessors (Key/Value) and the LINQ Count()
             // extension as a value, not a method group.
@@ -301,11 +353,8 @@ internal static class DialogPositionPatches
             // across composers are the safe choice for multi-composer
             // dialogs; most spawn-style dialogs have one composer.
             int             restoredCount       = 0;
-            double          maxLogicalH         = 0.0;
-            double          maxLogicalW         = 0.0;
             double          minAnchorAbsXDevice = double.MaxValue;
             double          minAnchorAbsYDevice = double.MaxValue;
-            ICoreClientAPI? capi                = null;
 
             foreach (var kv in composers)
             {
@@ -314,38 +363,22 @@ internal static class DialogPositionPatches
                 var composer = kv.Value;
                 if (composer == null) continue;
 
-                capi ??= composer.Api;
-
                 var entry = _store.Get(dialogKey, composerName);
                 if (entry != null)
                 {
-                    ApplyEntry(composer.Bounds, entry);
+                    ApplyEntry(composer.Bounds, entry, composer.Api);
                     restoredCount++;
                 }
-
-                // Effective scale recipe mirrors ChatPatches.ApplyToBounds:
-                // OuterWidth/fixedWidth gives the live render scale, with
-                // RuntimeEnv.GUIScale as the fallback when fixedWidth is 0.
-                double scale = composer.Bounds.fixedWidth > 0
-                    ? composer.Bounds.OuterWidth / composer.Bounds.fixedWidth
-                    : Vintagestory.API.Config.RuntimeEnv.GUIScale;
-                if (scale <= 0) scale = 1;
-
-                double logicalH = composer.Bounds.OuterHeight > 0
-                    ? composer.Bounds.OuterHeight / scale
-                    : composer.Bounds.fixedHeight;
-                double logicalW = composer.Bounds.OuterWidth > 0
-                    ? composer.Bounds.OuterWidth / scale
-                    : composer.Bounds.fixedWidth;
-
-                if (logicalH > maxLogicalH) maxLogicalH = logicalH;
-                if (logicalW > maxLogicalW) maxLogicalW = logicalW;
 
                 // absX/absY are in device px (post-scale). Min across
                 // composers gives the dialog's top-left edge — the
                 // anchor point this freshly-opened dialog will cascade
                 // from (it sits at the anchor until the layout pass
-                // offsets it).
+                // offsets it). Per-dialog WIDTH/HEIGHT is no longer
+                // accumulated here: the variable-size packer measures
+                // each live dialog independently so a column of mixed-
+                // size dialogs (chest vs trunk vs vessel) stacks without
+                // overlap.
                 if (composer.Bounds.absX < minAnchorAbsXDevice)
                     minAnchorAbsXDevice = composer.Bounds.absX;
                 if (composer.Bounds.absY < minAnchorAbsYDevice)
@@ -355,38 +388,60 @@ internal static class DialogPositionPatches
             // Pass 2: cascade layout (spawn-style only). Register this
             // dialog at the end of its type's ordered live list, then
             // re-flow the whole set of open dialogs of this type into a
-            // WoW-bag-style column — slot 0 at the anchor, each next
-            // slot directly below, the column shifting upward when it
-            // would overflow the bottom edge, wrapping to a new column
-            // (in the configured direction) only once a column fills.
-            // Singletons skip this entirely and stay where ApplyEntry
-            // (or vanilla) put them.
-            CascadePlacement placement      = default;
-            int              slotIndex      = 0;
-            double           dialogHLogical = maxLogicalH > 0 ? maxLogicalH : DefaultStepHeight;
-            double           stepH          = dialogHLogical + RowGap;
-            double           guiScale       = Vintagestory.API.Config.RuntimeEnv.GUIScale > 0
+            // variable-size WoW-bag column: each dialog stacked directly
+            // below the previous one using its OWN measured height (so a
+            // tall trunk and a short vessel don't overlap), wrapping to a
+            // new column when the next dialog won't fit below the anchor,
+            // and finally clamped into the viewport so nothing lands
+            // off-screen. Singletons skip this entirely and stay where
+            // ApplyEntry (or vanilla) put them.
+            CascadePlacement placement = default;
+            int              slotIndex = 0;
+            double           guiScale  = Vintagestory.API.Config.RuntimeEnv.GUIScale > 0
                 ? Vintagestory.API.Config.RuntimeEnv.GUIScale
                 : 1.0;
 
             if (isSpawnStyle)
             {
-                double stepW = (maxLogicalW > 0 ? maxLogicalW : DefaultStepWidth) + ColumnGap;
-                double frameHeightDevice = capi != null
-                    ? capi.Render.FrameHeight
-                    : DefaultStepHeight * 4 * guiScale;  // safe fallback ≈ 4 slots
-                double screenHLogical = frameHeightDevice / guiScale;
+                var type = __instance.GetType();
 
-                // Anchor = where ApplyEntry just placed THIS dialog
-                // (or vanilla's default if no saved entry), before any
-                // cascade offset. minAnchorAbs* captured it in pass 1.
-                double anchorAbsX = minAnchorAbsXDevice < double.MaxValue ? minAnchorAbsXDevice : 0;
-                double anchorAbsY = minAnchorAbsYDevice < double.MaxValue ? minAnchorAbsYDevice : 0;
+                // This dialog's current top-left after pass 1: the saved
+                // position if a store entry was restored, else its raw
+                // vanilla spawn point.
+                double spawnAbsX = minAnchorAbsXDevice < double.MaxValue ? minAnchorAbsXDevice : 0;
+                double spawnAbsY = minAnchorAbsYDevice < double.MaxValue ? minAnchorAbsYDevice : 0;
+                bool   hadSavedEntry = restoredCount > 0;
 
                 slotIndex = AppendLiveDialog(__instance);
-                placement = ApplyColumnLayout(
-                    __instance.GetType(), anchorAbsX, anchorAbsY,
-                    guiScale, stepH, stepW, dialogHLogical, screenHLogical, __instance);
+
+                // Optional clutter cap (off unless configured): close the
+                // oldest live dialog(s) of this type until we're within
+                // the configured ceiling. No-op when _maxConcurrent <= 0.
+                EnforceConcurrencyCap(type, __instance);
+
+                // Resolve the stable batch anchor. A saved entry is
+                // authoritative (and refreshes the session anchor);
+                // otherwise we lock in the first dialog's spawn point on
+                // the batch's first open and reuse it. This is what stops
+                // fresh-file batches from scattering before the first
+                // close ever writes a store anchor — every dialog now
+                // cascades from one fixed point rather than from wherever
+                // it happened to spawn.
+                if (hadSavedEntry || !_typeAnchor.ContainsKey(type))
+                    _typeAnchor[type] = (spawnAbsX, spawnAbsY);
+
+                var (anchorAbsX, anchorAbsY) = _typeAnchor[type];
+
+                // A fresh dialog with no saved entry keeps its own vanilla
+                // base, which differs from the shared anchor; align that
+                // base to the anchor before cascading so anchor+slotOffset
+                // placement lands correctly. Saved-entry dialogs are
+                // already at the anchor (ApplyEntry put them there).
+                if (!hadSavedEntry)
+                    ShiftDialogTopLeftTo(__instance, anchorAbsX, anchorAbsY,
+                                         spawnAbsX, spawnAbsY, guiScale);
+
+                placement = ApplyVariableCascade(type, anchorAbsX, anchorAbsY, guiScale, __instance);
             }
 
             bool didSomething = restoredCount > 0 || isSpawnStyle;
@@ -439,6 +494,12 @@ internal static class DialogPositionPatches
             if (composers == null) return;
 
             bool isSpawnStyle = string.IsNullOrEmpty(__instance.ToggleKeyCombinationCode);
+
+            // Opt-out mirror of TryOpen: spawn-style dialogs are vanilla
+            // when cascade is disabled, so there's nothing to write back or
+            // re-flow. They were never added to the live list, so no
+            // bookkeeping to drop either. Singletons still save on close.
+            if (isSpawnStyle && !_cascadeBlockDialogs) return;
 
             // For spawn-style dialogs, the slot index is the dialog's
             // position in its type's live list. Slot 0 is the anchor —
@@ -578,7 +639,15 @@ internal static class DialogPositionPatches
 
         return new DialogPositionEntry
         {
-            Alignment    = bounds.Alignment.ToString(),
+            // We capture an ABSOLUTE on-screen position (absX/scale), so
+            // the stored alignment MUST be None. Persisting the dialog's
+            // compose-time alignment here is what caused the off-screen
+            // drift: on restore, CalcWorldBounds re-adds that alignment's
+            // offset on top of an already-absolute fixedX, so the dialog
+            // walks one alignment-offset further per open. (Dragged
+            // dialogs only round-tripped cleanly because vanilla's drag
+            // already rewrites them to Alignment.None.)
+            Alignment    = nameof(EnumDialogArea.None),
             FixedX       = bounds.absX / scale - appliedDx,
             FixedY       = bounds.absY / scale - appliedDy,
             FixedOffsetX = 0,
@@ -597,7 +666,7 @@ internal static class DialogPositionPatches
     /// alone and apply the offsets anyway. Better a partially-correct
     /// position than no position.
     /// </summary>
-    private static void ApplyEntry(ElementBounds bounds, DialogPositionEntry entry)
+    private static void ApplyEntry(ElementBounds bounds, DialogPositionEntry entry, ICoreClientAPI? capi = null)
     {
         // ignoreCase: case-insensitive parse avoids a "silently failed to
         // set alignment, dialog falls back to vanilla default" failure for
@@ -612,36 +681,48 @@ internal static class DialogPositionPatches
         bounds.fixedOffsetY = entry.FixedOffsetY;
         bounds.CalcWorldBounds();
 
-        // Post-hoc absX/absY correction.
+        // Absolute-target correction.
         //
-        // Setting alignment + fixed* then calling CalcWorldBounds doesn't
-        // reliably land the composer at the saved position: an internal
-        // layout pass sometimes re-applies an alignment offset we can't see
-        // through the public API. Rather than chase the cause, measure the
-        // resulting absX/absY against the intended target and push
-        // fixedOffsetX/Y to close the gap. Target is
-        // scale × (saved.fixedX + saved.fixedOffsetX) — the intended
-        // position for an alignment=None, zero-parent entry, which is what
-        // our drag-time save produces. Only applied for alignment=None;
-        // non-None saves are presumed to rely on the alignment math.
-        if (bounds.Alignment == EnumDialogArea.None)
+        // Stored fixedX/Y are ALWAYS an absolute on-screen position
+        // (CaptureEntry writes absX/scale). Pull the composer to that
+        // absolute target REGARDLESS of the stored alignment. Running this
+        // for every alignment (not just None) is what stops the
+        // toolmode/clayform-select drift — a non-None alignment otherwise
+        // re-adds its own offset here on every open. It also auto-heals
+        // legacy JSON written before this fix, which still carries a stale
+        // non-None alignment: the correction overrides whatever offset that
+        // alignment introduced and lands the dialog at the saved absolute.
+        double scale = bounds.fixedWidth > 0
+            ? bounds.OuterWidth / bounds.fixedWidth
+            : Vintagestory.API.Config.RuntimeEnv.GUIScale;
+        if (scale <= 0) scale = 1;
+
+        double targetAbsX = scale * (entry.FixedX + entry.FixedOffsetX);
+        double targetAbsY = scale * (entry.FixedY + entry.FixedOffsetY);
+
+        // Screen guard: clamp the dialog's top-left into the viewport so a
+        // position saved off-screen — legacy drift, or an anchor dragged
+        // past the edge on a large monitor (the 2560x1440 report) — snaps
+        // back into view instead of vanishing. OuterWidth/Height and the
+        // frame dims are all device px (post-scale), so this comparison is
+        // in the right space. Skipped when capi is unavailable.
+        if (capi != null)
         {
-            double scale = bounds.fixedWidth > 0
-                ? bounds.OuterWidth / bounds.fixedWidth
-                : Vintagestory.API.Config.RuntimeEnv.GUIScale;
-            if (scale <= 0) scale = 1;
+            double frameW = capi.Render.FrameWidth;
+            double frameH = capi.Render.FrameHeight;
+            if (frameW > 0 && bounds.OuterWidth  > 0)
+                targetAbsX = Math.Clamp(targetAbsX, 0, Math.Max(0, frameW - bounds.OuterWidth));
+            if (frameH > 0 && bounds.OuterHeight > 0)
+                targetAbsY = Math.Clamp(targetAbsY, 0, Math.Max(0, frameH - bounds.OuterHeight));
+        }
 
-            double targetAbsX = scale * (entry.FixedX + entry.FixedOffsetX);
-            double targetAbsY = scale * (entry.FixedY + entry.FixedOffsetY);
-            double deltaX     = targetAbsX - bounds.absX;
-            double deltaY     = targetAbsY - bounds.absY;
-
-            if (Math.Abs(deltaX) > 0.5 || Math.Abs(deltaY) > 0.5)
-            {
-                bounds.fixedOffsetX += deltaX / scale;
-                bounds.fixedOffsetY += deltaY / scale;
-                bounds.CalcWorldBounds();
-            }
+        double deltaX = targetAbsX - bounds.absX;
+        double deltaY = targetAbsY - bounds.absY;
+        if (Math.Abs(deltaX) > 0.5 || Math.Abs(deltaY) > 0.5)
+        {
+            bounds.fixedOffsetX += deltaX / scale;
+            bounds.fixedOffsetY += deltaY / scale;
+            bounds.CalcWorldBounds();
         }
     }
 
@@ -721,23 +802,34 @@ internal static class DialogPositionPatches
         if (idx >= 0)
         {
             list.RemoveAt(idx);
-            if (list.Count == 0) _liveDialogs.Remove(type);
+            if (list.Count == 0)
+            {
+                _liveDialogs.Remove(type);
+                // Batch fully closed — drop the session anchor so the next
+                // batch re-establishes one (from the store if a position
+                // was saved, else from its own first spawn).
+                _typeAnchor.Remove(type);
+            }
         }
         return idx;
     }
 
     /// <summary>
-    /// Re-flow all remaining live dialogs of a type after a close. Reads
-    /// the anchor + step dimensions off the first remaining dialog and
-    /// the saved store entry, then runs the column layout. Returns the
-    /// number of live dialogs re-laid (for diagnostics).
+    /// Re-flow all remaining live dialogs of a type after a close. Resolves
+    /// the anchor (saved entry first, else the first live dialog's
+    /// un-offset position) and re-runs the variable-size packer. Returns
+    /// the number of live dialogs re-laid (for diagnostics).
     /// </summary>
     private static int RelayoutType(Type dialogType, string dialogKey)
     {
         if (!_liveDialogs.TryGetValue(dialogType, out var list) || list.Count == 0)
             return 0;
 
-        // Find the first live dialog to read scale/step dims and anchor.
+        double guiScale = Vintagestory.API.Config.RuntimeEnv.GUIScale > 0
+            ? Vintagestory.API.Config.RuntimeEnv.GUIScale
+            : 1.0;
+
+        // First live dialog + its first composer give us the anchor.
         GuiDialog? first = null;
         foreach (var wr in list)
             if (wr.TryGetTarget(out var d) && d.Composers != null) { first = d; break; }
@@ -755,136 +847,314 @@ internal static class DialogPositionPatches
         if (firstComposer?.Bounds == null) return 0;
 
         var bounds = firstComposer.Bounds;
-        double scale = bounds.fixedWidth > 0
-            ? bounds.OuterWidth / bounds.fixedWidth
-            : Vintagestory.API.Config.RuntimeEnv.GUIScale;
-        if (scale <= 0) scale = 1;
 
-        double dialogHLogical = bounds.OuterHeight > 0 ? bounds.OuterHeight / scale : bounds.fixedHeight;
-        if (dialogHLogical <= 0) dialogHLogical = DefaultStepHeight;
-        double dialogWLogical = bounds.OuterWidth > 0 ? bounds.OuterWidth / scale : bounds.fixedWidth;
-        if (dialogWLogical <= 0) dialogWLogical = DefaultStepWidth;
-
-        double stepH = dialogHLogical + RowGap;
-        double stepW = dialogWLogical + ColumnGap;
-
-        double guiScale = Vintagestory.API.Config.RuntimeEnv.GUIScale > 0
-            ? Vintagestory.API.Config.RuntimeEnv.GUIScale
-            : 1.0;
-        double frameHeightDevice = firstComposer.Api != null
-            ? firstComposer.Api.Render.FrameHeight
-            : DefaultStepHeight * 4 * guiScale;
-        double screenHLogical = frameHeightDevice / guiScale;
-
-        // Anchor: prefer the saved entry (source of truth — the slot-0
-        // close just wrote it). Fall back to the first live dialog's
-        // current position minus its applied offset.
+        // Anchor (device px), in priority order:
+        //   1. Saved store entry — the source of truth the slot-0 close
+        //      just wrote (absolute position, None alignment). Also
+        //      refreshes the session anchor so they stay in sync.
+        //   2. The stable session anchor (_typeAnchor), set on the batch's
+        //      first open — covers fresh files with no store entry yet.
+        //   3. The first live dialog's current position minus its applied
+        //      cascade offset, recovering the true anchor as a last resort.
         double anchorAbsX, anchorAbsY;
         var entry = firstName != null ? _store?.Get(dialogKey, firstName) : null;
         if (entry != null)
         {
-            anchorAbsX = entry.FixedX * scale;
-            anchorAbsY = entry.FixedY * scale;
+            anchorAbsX = entry.FixedX * guiScale;
+            anchorAbsY = entry.FixedY * guiScale;
+            _typeAnchor[dialogType] = (anchorAbsX, anchorAbsY);
+        }
+        else if (_typeAnchor.TryGetValue(dialogType, out var sessionAnchor))
+        {
+            anchorAbsX = sessionAnchor.X;
+            anchorAbsY = sessionAnchor.Y;
         }
         else
         {
             double appliedDx = 0, appliedDy = 0;
             if (_appliedOffset.TryGetValue(first, out var a)) { appliedDx = a.DxLogical; appliedDy = a.DyLogical; }
-            anchorAbsX = bounds.absX - appliedDx * scale;
-            anchorAbsY = bounds.absY - appliedDy * scale;
+            anchorAbsX = bounds.absX - appliedDx * guiScale;
+            anchorAbsY = bounds.absY - appliedDy * guiScale;
         }
 
-        ApplyColumnLayout(dialogType, anchorAbsX, anchorAbsY,
-                          guiScale, stepH, stepW, dialogHLogical, screenHLogical, null);
+        ApplyVariableCascade(dialogType, anchorAbsX, anchorAbsY, guiScale, null);
         return list.Count;
     }
 
     /// <summary>
-    /// Re-lay-out every live spawn-style dialog of the given type into a
-    /// WoW-bag-style column: slot 0 at the anchor, each subsequent slot
-    /// directly below, the whole column shifting upward when it would
-    /// overflow the bottom edge, and wrapping to a new column (in the
-    /// configured direction) only once a column is full. Capacity per
-    /// column is <c>floor((screenH − dialogH) / stepH) + 1</c> — the
-    /// most slots that fit in the screen height, independent of where
-    /// the anchor sits (the anchor only determines how much shift the
-    /// column needs).
+    /// Re-lay-out every live spawn-style dialog of a type into a
+    /// variable-size WoW-bag column. Unlike the old uniform-slot model,
+    /// each dialog is stacked using its OWN measured height, so a column
+    /// of mixed-size dialogs (chest, trunk, vessel) packs flush with no
+    /// overlap and no gaps. A column wraps to the next (in the configured
+    /// direction, by its widest member) when the next dialog wouldn't fit
+    /// in the screen height. Three behaviors keep an over-full screen
+    /// usable:
     ///
-    /// Each dialog's target offset is computed from its index, and only
-    /// the delta from its currently-applied offset (tracked in
-    /// <see cref="_appliedOffset"/>) is applied — so repeated calls as
-    /// dialogs open and close never accumulate error.
+    ///   * <b>Shift-up</b>: a column whose natural extent would run off
+    ///     the bottom slides up (never past the top edge) so it fits.
+    ///   * <b>Gap compression</b>: a column still taller than the screen
+    ///     tightens its row gaps toward zero before anything overlaps.
+    ///   * <b>Viewport clamp</b>: as a last resort every dialog's
+    ///     top-left is clamped into the screen, so when there's genuinely
+    ///     more dialog area than screen the surplus piles at the edge —
+    ///     overlapping but still on-screen and clickable — instead of
+    ///     marching off into the void.
+    ///
+    /// Each dialog's target is applied as a delta from its currently-
+    /// applied offset (tracked in <see cref="_appliedOffset"/>), so
+    /// repeated calls as dialogs open and close never accumulate error.
     ///
     /// Returns the placement computed for <paramref name="dialogOfInterest"/>
     /// (for diagnostics), or default if it isn't in the list.
     /// </summary>
-    private static CascadePlacement ApplyColumnLayout(
-        Type dialogType, double anchorAbsX, double anchorAbsY, double scale,
-        double stepH, double stepW, double dialogHLogical, double screenHLogical,
+    private static CascadePlacement ApplyVariableCascade(
+        Type dialogType, double anchorAbsX, double anchorAbsY, double guiScale,
         GuiDialog? dialogOfInterest)
     {
         var result = default(CascadePlacement);
         if (!_liveDialogs.TryGetValue(dialogType, out var list)) return result;
 
         list.RemoveAll(wr => !wr.TryGetTarget(out _));
-        int total = list.Count;
-        if (total == 0) return result;
+        if (list.Count == 0) return result;
 
-        int capacity      = Math.Max(1, (int)Math.Floor((screenHLogical - dialogHLogical) / stepH) + 1);
-        int directionSign = _wrapDirection == CascadeWrapDirection.Right ? 1 : -1;
-
-        double anchorXLogical = anchorAbsX / scale;
-        double anchorYLogical = anchorAbsY / scale;
-
-        for (int idx = 0; idx < total; idx++)
+        // Resolve + measure every live dialog (logical px, each its own
+        // footprint). Parallel lists keep index ↔ dialog correspondence
+        // through both packing passes.
+        var dialogs = new List<GuiDialog>(list.Count);
+        var widths  = new List<double>(list.Count);
+        var heights = new List<double>(list.Count);
+        foreach (var wr in list)
         {
-            if (!list[idx].TryGetTarget(out var dialog) || dialog.Composers == null) continue;
+            if (!wr.TryGetTarget(out var d) || d.Composers == null) continue;
+            MeasureDialogLogical(d, guiScale, out double dw, out double dh);
+            dialogs.Add(d); widths.Add(dw); heights.Add(dh);
+        }
+        int n = dialogs.Count;
+        if (n == 0) return result;
 
-            int columnNumber     = idx / capacity;
-            int positionInColumn = idx % capacity;
-            int slotsInColumn    = Math.Min(capacity, total - columnNumber * capacity);
+        // Screen extent (logical). Falls back to a ~4-dialog screen if the
+        // render frame isn't readable yet (e.g. very early in open).
+        double frameW = _capi?.Render.FrameWidth  ?? 0;
+        double frameH = _capi?.Render.FrameHeight ?? 0;
+        double screenWLogical = frameW > 0 ? frameW / guiScale : DefaultStepWidth  * 4;
+        double screenHLogical = frameH > 0 ? frameH / guiScale : DefaultStepHeight * 4;
 
-            // Shift this column up just enough that its bottom slot fits
-            // on screen. Clamp so slot 0 never crosses the top edge — it
-            // can't need to, since slotsInColumn <= capacity guarantees
-            // the column fits in the screen height.
-            double bottomNoShift = anchorYLogical + (slotsInColumn - 1) * stepH + dialogHLogical;
-            double shift         = Math.Max(0, bottomNoShift - screenHLogical);
-            shift                = Math.Min(shift, anchorYLogical);
+        double anchorXLogical = anchorAbsX / guiScale;
+        double anchorYLogical = anchorAbsY / guiScale;
+        int    dirSign        = _wrapDirection == CascadeWrapDirection.Right ? 1 : -1;
 
-            double desiredDx = directionSign * columnNumber * stepW;
-            double desiredDy = positionInColumn * stepH - shift;
-
-            if (!_appliedOffset.TryGetValue(dialog, out var applied))
+        // Phase 1 — assign dialogs to columns by their real heights,
+        // wrapping when the next dialog wouldn't fit in the screen height.
+        var columns = new List<List<int>>();
+        var current = new List<int>();
+        double colH = 0;
+        for (int i = 0; i < n; i++)
+        {
+            double add = current.Count == 0 ? heights[i] : RowGap + heights[i];
+            if (current.Count > 0 && colH + add > screenHLogical)
             {
-                applied = new AppliedOffset();
-                _appliedOffset.Add(dialog, applied);
+                columns.Add(current);
+                current = new List<int>();
+                colH    = 0;
+                add     = heights[i];
+            }
+            current.Add(i);
+            colH += add;
+        }
+        if (current.Count > 0) columns.Add(current);
+
+        // Phase 2 — place each column. Top starts at the anchor, shifts up
+        // only as far as needed (never above 0); gaps compress toward 0
+        // when a column is taller than the screen; every dialog is finally
+        // clamped into the viewport.
+        double columnX = anchorXLogical;
+        for (int c = 0; c < columns.Count; c++)
+        {
+            var members = columns[c];
+            double colMaxW = 0, sumH = 0;
+            foreach (int i in members) { if (widths[i] > colMaxW) colMaxW = widths[i]; sumH += heights[i]; }
+
+            int    gaps     = Math.Max(0, members.Count - 1);
+            double naturalH = sumH + gaps * RowGap;
+            double gap      = RowGap;
+            double top;
+            if (naturalH <= screenHLogical)
+            {
+                top = Math.Clamp(anchorYLogical, 0, Math.Max(0, screenHLogical - naturalH));
+            }
+            else
+            {
+                top = 0;
+                if (gaps > 0) gap = Math.Max(0, (screenHLogical - sumH) / gaps);
             }
 
-            double deltaX = desiredDx - applied.DxLogical;
-            double deltaY = desiredDy - applied.DyLogical;
-            if (Math.Abs(deltaX) > 0.001 || Math.Abs(deltaY) > 0.001)
+            double y = top;
+            for (int r = 0; r < members.Count; r++)
             {
-                foreach (var kv in dialog.Composers)
-                {
-                    var composer = kv.Value;
-                    if (composer?.Bounds == null) continue;
-                    composer.Bounds.fixedOffsetX += deltaX;
-                    composer.Bounds.fixedOffsetY += deltaY;
-                    composer.Bounds.CalcWorldBounds();
-                }
-                applied.DxLogical = desiredDx;
-                applied.DyLogical = desiredDy;
+                int i = members[r];
+
+                double absXL = columnX;
+                double absYL = y;
+                if (screenWLogical > 0 && widths[i]  > 0)
+                    absXL = Math.Clamp(absXL, 0, Math.Max(0, screenWLogical - widths[i]));
+                if (screenHLogical > 0 && heights[i] > 0)
+                    absYL = Math.Clamp(absYL, 0, Math.Max(0, screenHLogical - heights[i]));
+
+                double desiredDx = absXL - anchorXLogical;
+                double desiredDy = absYL - anchorYLogical;
+
+                ApplyOffsetTo(dialogs[i], desiredDx, desiredDy);
+
+                if (dialogOfInterest != null && ReferenceEquals(dialogs[i], dialogOfInterest))
+                    result = new CascadePlacement(c, r, desiredDx, desiredDy, top, columns.Count, members.Count);
+
+                y += heights[i] + gap;
             }
 
-            if (dialogOfInterest != null && ReferenceEquals(dialog, dialogOfInterest))
-            {
-                result = new CascadePlacement(columnNumber, positionInColumn,
-                                              desiredDx, desiredDy, shift, capacity, slotsInColumn);
-            }
+            columnX += dirSign * (colMaxW + ColumnGap);
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Measure a dialog's on-screen footprint in logical (pre-GUI-scale)
+    /// pixels, reducing across its composers (max width/height) for the
+    /// rare multi-composer dialog. Falls back to the Default* sizes if no
+    /// composer has been laid out yet, so packing still produces sane
+    /// spacing on the very first frame.
+    /// </summary>
+    private static void MeasureDialogLogical(GuiDialog dialog, double guiScale,
+                                             out double wLogical, out double hLogical)
+    {
+        wLogical = 0; hLogical = 0;
+        if (dialog.Composers == null) { wLogical = DefaultStepWidth; hLogical = DefaultStepHeight; return; }
+
+        foreach (var kv in dialog.Composers)
+        {
+            var b = kv.Value?.Bounds;
+            if (b == null) continue;
+
+            // Effective scale mirrors CaptureEntry/ApplyEntry:
+            // OuterWidth/fixedWidth, RuntimeEnv.GUIScale as the fallback.
+            double s = b.fixedWidth > 0 ? b.OuterWidth / b.fixedWidth : guiScale;
+            if (s <= 0) s = 1;
+
+            double w = b.OuterWidth  > 0 ? b.OuterWidth  / s : b.fixedWidth;
+            double h = b.OuterHeight > 0 ? b.OuterHeight / s : b.fixedHeight;
+            if (w > wLogical) wLogical = w;
+            if (h > hLogical) hLogical = h;
+        }
+
+        if (wLogical <= 0) wLogical = DefaultStepWidth;
+        if (hLogical <= 0) hLogical = DefaultStepHeight;
+    }
+
+    /// <summary>
+    /// Shift a whole dialog so its top-left moves from its current position
+    /// (<paramref name="curAbsX"/>/<paramref name="curAbsY"/>, device px) to
+    /// a target (device px), by nudging every composer's fixedOffset by the
+    /// same logical delta. Used to align a freshly-spawned dialog's vanilla
+    /// base onto the shared batch anchor BEFORE the cascade runs — the
+    /// cascade then layers its slot offset on top. This base shift is
+    /// deliberately NOT recorded in <see cref="_appliedOffset"/> (which
+    /// tracks only the cascade slot offset); the two compose cleanly because
+    /// the base shift is constant for the dialog's lifetime and the cascade
+    /// delta adjusts only the slot portion.
+    /// </summary>
+    private static void ShiftDialogTopLeftTo(GuiDialog dialog,
+                                             double targetAbsX, double targetAbsY,
+                                             double curAbsX, double curAbsY, double guiScale)
+    {
+        if (dialog.Composers == null) return;
+        if (guiScale <= 0) guiScale = 1;
+
+        double dxLogical = (targetAbsX - curAbsX) / guiScale;
+        double dyLogical = (targetAbsY - curAbsY) / guiScale;
+        if (Math.Abs(dxLogical) <= 0.001 && Math.Abs(dyLogical) <= 0.001) return;
+
+        foreach (var kv in dialog.Composers)
+        {
+            var b = kv.Value?.Bounds;
+            if (b == null) continue;
+            b.fixedOffsetX += dxLogical;
+            b.fixedOffsetY += dyLogical;
+            b.CalcWorldBounds();
+        }
+    }
+
+    /// <summary>
+    /// Move a dialog to a target cascade offset (logical px, relative to
+    /// the anchor) by applying only the delta from its currently-applied
+    /// offset, then recording the new applied offset. Applying deltas
+    /// rather than absolute offsets is what keeps repeated re-layouts from
+    /// accumulating error.
+    /// </summary>
+    private static void ApplyOffsetTo(GuiDialog dialog, double desiredDx, double desiredDy)
+    {
+        if (dialog.Composers == null) return;
+
+        if (!_appliedOffset.TryGetValue(dialog, out var applied))
+        {
+            applied = new AppliedOffset();
+            _appliedOffset.Add(dialog, applied);
+        }
+
+        double deltaX = desiredDx - applied.DxLogical;
+        double deltaY = desiredDy - applied.DyLogical;
+        if (Math.Abs(deltaX) <= 0.001 && Math.Abs(deltaY) <= 0.001) return;
+
+        foreach (var kv in dialog.Composers)
+        {
+            var b = kv.Value?.Bounds;
+            if (b == null) continue;
+            b.fixedOffsetX += deltaX;
+            b.fixedOffsetY += deltaY;
+            b.CalcWorldBounds();
+        }
+        applied.DxLogical = desiredDx;
+        applied.DyLogical = desiredDy;
+    }
+
+    /// <summary>Count of live (non-collected) dialogs in a type's list.</summary>
+    private static int CountLive(List<WeakReference<GuiDialog>> list)
+    {
+        int count = 0;
+        foreach (var wr in list) if (wr.TryGetTarget(out _)) count++;
+        return count;
+    }
+
+    /// <summary>
+    /// Enforce the optional concurrent-dialog ceiling for a spawn-style
+    /// type by closing the oldest dialog(s) until the live count is within
+    /// <see cref="_maxConcurrent"/>. No-op when the cap is 0 (unlimited).
+    /// Never closes <paramref name="keep"/> (the dialog just opened).
+    ///
+    /// Closing routes through the vanilla <c>TryClose</c>, which our
+    /// <see cref="TryClose_Postfix"/> sees — it removes the dialog from the
+    /// live list and re-flows the remainder, so the column compacts. The
+    /// defensive <see cref="RemoveLiveDialog"/> and the iteration guard
+    /// cover the case where a close doesn't route through the postfix.
+    /// </summary>
+    private static void EnforceConcurrencyCap(Type dialogType, GuiDialog keep)
+    {
+        if (_maxConcurrent <= 0) return;
+        if (!_liveDialogs.TryGetValue(dialogType, out var list)) return;
+
+        int guard = 0;
+        while (CountLive(list) > _maxConcurrent && guard++ < 256)
+        {
+            GuiDialog? oldest = null;
+            foreach (var wr in list)
+                if (wr.TryGetTarget(out var d) && !ReferenceEquals(d, keep)) { oldest = d; break; }
+            if (oldest == null) break;   // only 'keep' is left — nothing to trim
+
+            try { oldest.TryClose(); }
+            catch (Exception ex) { PatchLogger.Warn(nameof(EnforceConcurrencyCap), ex); }
+
+            RemoveLiveDialog(oldest);    // idempotent if the postfix already did it
+        }
     }
 
     public static void Dispose()
@@ -893,7 +1163,10 @@ internal static class DialogPositionPatches
         _store          = null;
         _capi           = null;
         _wrapDirection  = CascadeWrapDirection.Left;
+        _maxConcurrent  = 0;
+        _cascadeBlockDialogs = true;
         _liveDialogs.Clear();
+        _typeAnchor.Clear();
         // _appliedOffset is a ConditionalWeakTable — no Clear(); entries
         // fall out with their dialog keys on GC.
     }

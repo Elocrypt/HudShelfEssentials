@@ -18,7 +18,7 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
     private const string HarmonyId = "hudshelfessentials.harmony";
 
     /// <summary>Build identifier — bump on every handoff so logs identify the build.</summary>
-    private const string BuildTag = "v0.4.1";
+    private const string BuildTag = "v0.5.1";
 
     private Harmony?     _harmony;
     private ShelfBridge? _bridge;
@@ -85,14 +85,19 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         CoordsPatches.Configure(_bridge);
         MinimapPatches.Configure(_bridge);
         ChatPatches.Configure(_bridge);
+        TrashSlotPatches.Configure(_bridge);
 
         if (config.PersistDialogPositions)
         {
             _dialogStore = new DialogPositionStore(capi);
-            DialogPositionPatches.Configure(_dialogStore, capi, config.CascadeWrapDirection);
+            DialogPositionPatches.Configure(
+                _dialogStore, capi, config.CascadeWrapDirection,
+                config.MaxConcurrentBlockDialogs, config.CascadeBlockDialogs);
             PatchLogger.Info(
                 $"Config: PersistDialogPositions=true — moveable dialogs will remember their positions. " +
-                $"CascadeWrapDirection={config.CascadeWrapDirection}.");
+                $"CascadeBlockDialogs={config.CascadeBlockDialogs}, " +
+                $"CascadeWrapDirection={config.CascadeWrapDirection}, " +
+                $"MaxConcurrentBlockDialogs={(config.MaxConcurrentBlockDialogs > 0 ? config.MaxConcurrentBlockDialogs.ToString() : "unlimited")}.");
         }
         else
         {
@@ -153,10 +158,15 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         bool dialogPosOk = config.PersistDialogPositions
     && TryApply(nameof(DialogPositionPatches), () => DialogPositionPatches.TryApply(_harmony));
 
+        // Optional third-party integration: only does anything when
+        // RedSpecsTrashSlot is installed (TryApply resolves the type by
+        // reflection and returns false cleanly when it's absent).
+        bool trashSlotOk = TryApply(nameof(TrashSlotPatches), () => TrashSlotPatches.TryApply(_harmony));
+
         bool anyActive = hotbarOk || statbarOk || blockInfoOk
                       || hudUiHotbarOk || hudUiBlockOk || hudUiBarsOk
                       || gearOk || coordsOk || minimapOk || chatOk 
-                      || dialogPosOk;
+                      || dialogPosOk || trashSlotOk;
 
         if (anyActive)
         {
@@ -171,7 +181,8 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
                 coordsOk      ? "coords"           : null,
                 minimapOk     ? "minimap"          : null,
                 chatOk        ? "chat"             : null,
-                dialogPosOk   ? "dialog-positions" : null)
+                dialogPosOk   ? "dialog-positions" : null,
+                trashSlotOk   ? "trash-slot"       : null)
                 .Trim(' ', ',');
             var dragNote = hitTesterOk
                 ? "with HitTester fallback"
@@ -210,6 +221,7 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         try { HudUIStandaloneBarPatches.Dispose();  } catch { /* best-effort cleanup */ }
         try { HudUIBridge.Dispose();                } catch { /* best-effort cleanup */ }
         try { DialogPositionPatches.Dispose();      } catch { /* best-effort cleanup */ }
+        try { TrashSlotPatches.Dispose();           } catch { /* best-effort cleanup */ }
         try { _harmony?.UnpatchAll(HarmonyId); }
         catch { /* best-effort cleanup */ }
         _harmony = null;

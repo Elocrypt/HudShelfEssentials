@@ -11,6 +11,118 @@ saved position keys; those are called out below when they happen.
 
 (Nothing parked.)
 
+## [0.5.1] — 2026/05/31
+
+Adds the mod's first optional third-party integration: the trash slot from
+[RedSpecsTrashSlot](https://mods.vintagestory.at/redspecstrashslot) becomes
+draggable through HudShelf, with its position remembered across sessions.
+No effect — and no overhead beyond one reflection lookup at startup — when
+that mod isn't installed.
+
+### Added
+- **RedSpecsTrashSlot integration.** When the trash-slot mod is present,
+  its `TrashSlotGui` HUD element is registered with HudShelf and becomes
+  draggable in edit mode like the vanilla hotbar; its position persists
+  under the key `hudshelfessentials:trashslot`. The integration is
+  reflection-only against `RedSpecsTrashSlot.src.TrashSlotGui`, so the
+  mod carries no compile-time dependency on it — if the type can't be
+  resolved at startup, `TrashSlotPatches.TryApply` logs one Info line and
+  returns, and the rest of Hud Shelf: Essentials is unaffected. Drag-click
+  registration reuses the existing generic anchor+offset HitTester fallback
+  in `HudShelfPatches`; no trash-slot-specific input handling was needed.
+- **`IntegrationHudIds.TrashSlot`** position key, in a new
+  `IntegrationHudIds` registry — a sibling to `VanillaHudIds` that holds
+  ids for optional third-party integrations, so the vanilla registry stays
+  engine-only. The same "never change this key" contract as the vanilla
+  ids applies.
+
+### Notes
+- The trash slot becomes independently positionable. The trash mod
+  normally parks it just right of the hotbar at compose time (a one-shot
+  anchor), so it does not trail the hotbar when the hotbar is dragged —
+  with this release that pin is effectively replaced by the slot's own
+  saved HudShelf position. Re-linking it to follow the hotbar would be a
+  separate feature.
+- `TrashSlotPatches` follows the same per-patch error-isolation pattern as
+  the other patches: a failure disables only the trash-slot integration.
+
+## [0.5.0] — 2026/05/31
+
+Reworks the spawn-style dialog cascade into a variable-size packer, fixes
+the off-screen position drift, arranges the first batch of windows on a
+fresh config instead of scattering them, moves the mod's config into its
+own folder, and adds two new config options (a cascade opt-out and a
+concurrent-window cap).
+
+> **Saved-data note (pre-1.0).** This release moves
+> `hudshelfessentials.json` and `hudshelfessentials-dialogs.json` into a
+> new `ModConfig/hudshelfessentials/` subfolder and bumps the dialog
+> store to format v2. Both are migrated automatically on first launch —
+> config settings are preserved; saved dialog positions are cleared once
+> (they re-save as windows close) — and the old flat files are removed.
+> No manual action required.
+
+### Added
+- **`CascadeBlockDialogs`** config flag (default `true`). When `false`,
+  spawn-style dialogs (chests, crafting tables, looted entities) are left
+  fully vanilla — no anchor, no restore on open, no cascade — while
+  hotkey-toggleable dialogs (inventory, character sheet, etc.) still
+  remember their positions. A finer opt-out than `PersistDialogPositions`,
+  which disables the whole layer. Keeping persistence while disabling the
+  cascade is intentionally not offered: it would stack every chest on a
+  single saved point, which is worse than vanilla's scatter, so "cascade
+  off" means "spawn-style dialogs go vanilla".
+- **`MaxConcurrentBlockDialogs`** config flag (default `0` = unlimited).
+  When set above `0`, opening a spawn-style dialog past the ceiling
+  auto-closes the oldest open dialog of that type. Off by default —
+  auto-closing a window the player opened is surprising — and offered for
+  players who'd rather bound the on-screen clutter.
+
+### Changed
+- **Spawn-style cascade rewritten as a variable-size packer.** Each open
+  dialog of a type is now stacked using its OWN measured height, so a
+  column of differently-sized windows (chest vs trunk vs storage vessel)
+  packs flush with no overlap and no gaps; columns wrap by their widest
+  member. Previously a single uniform slot height was applied to the
+  whole column, which overlapped mixed-size dialogs.
+- **Over-full screens stay usable.** When a column is taller than the
+  screen its row gaps now compress toward zero, and as a last resort
+  every dialog's top-left is clamped into the viewport — so opening more
+  windows than physically fit piles the surplus at the screen edge
+  (overlapping but on-screen and clickable) instead of marching
+  off-screen.
+- **First batch on a fresh config now arranges immediately.** The cascade
+  establishes a stable anchor on the first open of a batch (the first
+  window's spawn point, or the saved position if one exists) instead of
+  waiting for the first close to write one — so opening several same-type
+  windows on brand-new config files cascades cleanly rather than
+  scattering. The anchor is dropped when the last window of a type closes.
+- **Config moved into its own folder.** `hudshelfessentials.json` and
+  `hudshelfessentials-dialogs.json` now live under
+  `ModConfig/hudshelfessentials/`, matching how HudShelf and HudClock
+  organize their files. Existing flat files migrate into the folder
+  automatically on first launch and the old copies are deleted.
+
+### Fixed
+- **Off-screen position drift.** Spawn-style dialogs that were never
+  dragged — tool-mode select, clayforming mode select, freshly-placed
+  containers — walked further off-screen on every open/close cycle. The
+  store recorded the post-alignment absolute position while also keeping
+  the dialog's compose-time alignment, so restore re-applied that
+  alignment offset on top of an already-absolute coordinate each open.
+  Capture now normalizes every entry to `alignment: None` + absolute, and
+  restore pulls the dialog to the saved absolute regardless of stored
+  alignment — which also auto-heals legacy entries. The viewport clamp
+  rescues positions that were already saved off-screen. The dialog store
+  is bumped to format v2 and the old data cleared once on update.
+
+### Notes
+- The 0.4.0 known limitation still stands: dragging the anchor dialog
+  while sibling dialogs of the same type are open does not re-align the
+  live cascade — siblings re-anchor on their next open.
+- The Immersive Mouse Mode stand-down from 0.4.1 is unchanged; position
+  memory still defers to vanilla while IMM is active.
+
 ## [0.4.1] — 2026/05/29
 
 ### Fixed
