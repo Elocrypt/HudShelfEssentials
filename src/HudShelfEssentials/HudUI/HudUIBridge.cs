@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Reflection;
 using HarmonyLib;
 using HudShelf.Essentials.Bridge;
@@ -34,6 +35,17 @@ internal static class HudUIBridge
     private static PropertyInfo? _sizeProp;
     private static FieldInfo?    _sizeXField;
     private static FieldInfo?    _sizeYField;
+
+    // Compiled per-frame accessors. The standalone-bar, hotbar and
+    // block-info patches set WindowPos and read the root size every frame;
+    // through reflection that was a GetConstructor, an object[] and a
+    // boxed Vector2 per set, and four reflected reads plus a boxed size per
+    // read. Built on first use; on any build failure the reflection path
+    // below stays in use.
+    private static Action<object, float, float>?   _setWindowPos;
+    private static bool                            _setWindowPosBuilt;
+    private static System.Func<object, (float, float)>?    _readRootSize;
+    private static bool                            _readRootSizeBuilt;
 
     // EdgeBarController and friends (HudUI 1.1.1+).
     private static PropertyInfo? _instanceProp;
@@ -235,6 +247,17 @@ internal static class HudUIBridge
         if (_windowPosProp == null) return false;
         try
         {
+            if (!_setWindowPosBuilt)
+            {
+                _setWindowPosBuilt = true;
+                _setWindowPos = BuildSetWindowPos(_windowPosProp);
+            }
+            if (_setWindowPos != null)
+            {
+                _setWindowPos(dialog, x, y);
+                return true;
+            }
+
             // OpenTK.Mathematics.Vector2 — built via reflection to avoid
             // taking a hard OpenTK dependency in patch code.
             var vec2Type = _windowPosProp.PropertyType;
@@ -260,6 +283,17 @@ internal static class HudUIBridge
     {
         try
         {
+            if (!_readRootSizeBuilt && _rootElementProp != null)
+            {
+                _readRootSizeBuilt = true;
+                _readRootSize = BuildReadRootSize(_rootElementProp);
+            }
+            if (_readRootSize != null)
+            {
+                var (cw, ch) = _readRootSize(dialog);
+                return (cw, ch);
+            }
+
             var rootElement = _rootElementProp?.GetValue(dialog);
             if (rootElement == null) return (0, 0);
 
@@ -287,6 +321,85 @@ internal static class HudUIBridge
         {
             PatchLogger.Warn(nameof(GetRootRenderSize), ex);
             return (0, 0);
+        }
+    }
+
+    /// <summary>
+    /// <c>(d, x, y) =&gt; ((Dialog)d).WindowPos = new Vector2(x, y)</c>. Null if
+    /// the property type has no (float, float) constructor or can't be set.
+    /// </summary>
+    private static Action<object, float, float>? BuildSetWindowPos(PropertyInfo prop)
+    {
+        try
+        {
+            if (prop.DeclaringType == null || !prop.CanWrite) return null;
+            var ctor = prop.PropertyType.GetConstructor(new[] { typeof(float), typeof(float) });
+            if (ctor == null) return null;
+
+            var d = Expression.Parameter(typeof(object), "d");
+            var x = Expression.Parameter(typeof(float), "x");
+            var y = Expression.Parameter(typeof(float), "y");
+            var body = Expression.Assign(
+                Expression.Property(Expression.Convert(d, prop.DeclaringType), prop),
+                Expression.New(ctor, x, y));
+            return Expression.Lambda<Action<object, float, float>>(body, d, x, y).Compile();
+        }
+        catch (Exception ex)
+        {
+            PatchLogger.Warn(nameof(BuildSetWindowPos), ex);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// <c>d =&gt; d.RootElement?.RenderObject?.Size</c> as <c>(X, Y)</c>, typed
+    /// against the declared property types. Null when those declared types
+    /// don't expose the members (e.g. they're only on subclasses), in which
+    /// case the reflection path handles it.
+    /// </summary>
+    private static System.Func<object, (float, float)>? BuildReadRootSize(PropertyInfo rootProp)
+    {
+        try
+        {
+            if (rootProp.DeclaringType == null) return null;
+            var renderObjectProp = rootProp.PropertyType.GetProperty("RenderObject", BindingFlags.Instance | BindingFlags.Public);
+            if (renderObjectProp == null) return null;
+            var sizeProp = renderObjectProp.PropertyType.GetProperty("Size", BindingFlags.Instance | BindingFlags.Public);
+            if (sizeProp == null) return null;
+            var xField = sizeProp.PropertyType.GetField("X");
+            var yField = sizeProp.PropertyType.GetField("Y");
+            if (xField == null || yField == null) return null;
+
+            var d    = Expression.Parameter(typeof(object), "d");
+            var root = Expression.Variable(rootProp.PropertyType, "root");
+            var ro   = Expression.Variable(renderObjectProp.PropertyType, "ro");
+            var size = Expression.Variable(sizeProp.PropertyType, "size");
+            var ret  = Expression.Label(typeof((float, float)), "ret");
+            var tupleCtor = typeof((float, float)).GetConstructor(new[] { typeof(float), typeof(float) })!;
+            var zero = Expression.New(tupleCtor, Expression.Constant(0f), Expression.Constant(0f));
+
+            Expression IfNullReturn(ParameterExpression v) =>
+                v.Type.IsValueType
+                    ? Expression.Empty()
+                    : Expression.IfThen(Expression.Equal(v, Expression.Constant(null, v.Type)), Expression.Return(ret, zero));
+
+            var body = Expression.Block(
+                new[] { root, ro, size },
+                Expression.Assign(root, Expression.Property(Expression.Convert(d, rootProp.DeclaringType), rootProp)),
+                IfNullReturn(root),
+                Expression.Assign(ro, Expression.Property(root, renderObjectProp)),
+                IfNullReturn(ro),
+                Expression.Assign(size, Expression.Property(ro, sizeProp)),
+                Expression.Label(ret, Expression.New(tupleCtor,
+                    Expression.Convert(Expression.Field(size, xField), typeof(float)),
+                    Expression.Convert(Expression.Field(size, yField), typeof(float)))));
+
+            return Expression.Lambda<System.Func<object, (float, float)>>(body, d).Compile();
+        }
+        catch (Exception ex)
+        {
+            PatchLogger.Warn(nameof(BuildReadRootSize), ex);
+            return null;
         }
     }
 
@@ -424,6 +537,10 @@ internal static class HudUIBridge
         _guiBaseType            = null;
         _windowPosProp          = null;
         _windowSizeProp         = null;
+        _setWindowPos           = null;
+        _setWindowPosBuilt      = false;
+        _readRootSize           = null;
+        _readRootSizeBuilt      = false;
         _rootElementProp        = null;
         _renderObjectProp       = null;
         _sizeProp               = null;

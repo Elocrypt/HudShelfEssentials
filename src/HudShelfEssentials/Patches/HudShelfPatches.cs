@@ -25,6 +25,11 @@ namespace HudShelf.Essentials.Patches;
 /// <c>RegisteredHud.CurrentPosition</c> plus <c>HudRegistration.GetBounds()</c>
 /// — i.e., exactly what <c>EditModeRenderer</c> already does.
 ///
+/// HudShelf 0.3.3 does this fallback itself, so the patch is only applied
+/// to older HudShelf builds. That matters for performance as well: this
+/// postfix runs on every hit test, which in edit mode is every HUD every
+/// frame, and it reads through PropertyInfo and DynamicInvoke.
+///
 /// The patch is best-effort: if any required type or member can't be
 /// resolved, the patch is skipped with a single log line. The rest of the
 /// mod (registration, position application, persistence) continues to work;
@@ -41,11 +46,24 @@ internal static class HudShelfPatches
     private static PropertyInfo? _offsetXProp;          // HudPosition.OffsetX -> double
     private static PropertyInfo? _offsetYProp;          // HudPosition.OffsetY -> double
 
+    /// <summary>First HudShelf version with the native fallback.</summary>
+    private static readonly Version NativeFallbackVersion = new(0, 3, 3);
+
     public static bool TryApply(Harmony harmony)
     {
         try
         {
             var hitTesterType        = ResolveType("HudShelf.Bounds.HitTester");
+
+            var shelfVersion = hitTesterType?.Assembly.GetName().Version;
+            if (shelfVersion != null && shelfVersion >= NativeFallbackVersion)
+            {
+                PatchLogger.Info(
+                    $"HudShelf {shelfVersion} hit-tests multi-composer HUDs natively; " +
+                    "HitTester patch not needed.");
+                return true;
+            }
+
             var registeredHudType    = ResolveType("HudShelf.Internal.RegisteredHud");
             var hudRegistrationType  = ResolveType("HudShelf.HudRegistration")
                                     ?? ResolveType("HudShelf.Api.HudRegistration");
@@ -243,5 +261,15 @@ internal static class HudShelfPatches
             if (t != null) return t;
         }
         return null;
+    }
+
+    public static void Dispose()
+    {
+        _registrationProp    = null;
+        _currentPositionProp = null;
+        _getBoundsProp       = null;
+        _anchorProp          = null;
+        _offsetXProp         = null;
+        _offsetYProp         = null;
     }
 }

@@ -185,10 +185,22 @@ internal sealed class DialogPositionStore
             composerMap = new Dictionary<string, DialogPositionEntry>();
             _data.Dialogs[dialogKey] = composerMap;
         }
+        else if (composerMap.TryGetValue(composerName, out var existing) && SamePosition(existing, entry))
+        {
+            // Closing a window that wasn't moved: nothing to write.
+            return;
+        }
         composerMap[composerName] = entry;
 
         SaveToDisk();
     }
+
+    private static bool SamePosition(DialogPositionEntry a, DialogPositionEntry b) =>
+        string.Equals(a.Alignment, b.Alignment, StringComparison.Ordinal) &&
+        Math.Abs(a.FixedX - b.FixedX) < 0.01 &&
+        Math.Abs(a.FixedY - b.FixedY) < 0.01 &&
+        Math.Abs(a.FixedOffsetX - b.FixedOffsetX) < 0.01 &&
+        Math.Abs(a.FixedOffsetY - b.FixedOffsetY) < 0.01;
 
     /// <summary>
     /// Drop a previously-saved entry. Used by the eventual "reset

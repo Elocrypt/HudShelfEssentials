@@ -49,9 +49,9 @@ public sealed class HudShelfEssentialsConfig
     public bool PersistDialogPositions { get; set; } = true;
 
     /// <summary>
-    /// When true (default), spawn-style dialogs — chests, crafting
-    /// tables, looted entities, and anything else without a hotkey toggle
-    /// — use the WoW-bag cascade: a shared per-type anchor, each new one
+    /// When true (default), container dialogs — chests, crafting
+    /// tables, looted creatures, and any other block-entity window — use
+    /// the WoW-bag cascade: a shared per-type anchor, each new one
     /// stacked below the last, compacting on close.
     ///
     /// When false, those dialogs are left completely vanilla: they open
@@ -71,7 +71,7 @@ public sealed class HudShelfEssentialsConfig
     /// <summary>
     /// Direction the spawn-style dialog cascade wraps when a column
     /// runs out of vertical room (chests, crafting tables, looted
-    /// entity inventories — anything without a hotkey toggle).
+    /// creature inventories).
     ///
     /// <c>Left</c> (default) suits ultrawide setups where the saved
     /// anchor typically lives toward screen-right — new columns grow
@@ -88,9 +88,8 @@ public sealed class HudShelfEssentialsConfig
     public CascadeWrapDirection CascadeWrapDirection { get; set; } = CascadeWrapDirection.Left;
 
     /// <summary>
-    /// Maximum number of spawn-style dialogs of one type (chests,
-    /// crafting tables, looted entities — anything without a hotkey
-    /// toggle) allowed open at once.
+    /// Maximum number of container dialogs of one type (chests,
+    /// crafting tables, looted creatures) allowed open at once.
     ///
     /// <c>0</c> (default) means unlimited: the cascade keeps packing and
     /// the viewport clamp keeps every dialog on-screen and clickable even
@@ -103,6 +102,16 @@ public sealed class HudShelfEssentialsConfig
     /// on-screen clutter. Negative values are treated as 0.
     /// </summary>
     public int MaxConcurrentBlockDialogs { get; set; } = 0;
+
+    /// <summary>
+    /// When true (default) and RedSpecsTrashSlot is installed, moving the
+    /// hotbar moves the trash slot by the same amount so it stays docked
+    /// next to it. The trash slot is still independently draggable.
+    /// When false the trash slot only moves when dragged itself.
+    ///
+    /// Only applies to the vanilla hotbar; ignored when HudUI replaces it.
+    /// </summary>
+    public bool TrashSlotFollowsHotbar { get; set; } = true;
 
     // Lives in Essentials' own ModConfig subfolder so users can find our
     // files instead of scanning a flat directory of dozens of mod JSONs.

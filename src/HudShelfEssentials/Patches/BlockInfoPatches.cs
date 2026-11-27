@@ -263,4 +263,19 @@ internal static class BlockInfoPatches
             }
         return null;
     }
+
+    /// <summary>
+    /// Release static state on unload. Without this the previous world's
+    /// bridge (and through it the client API and world) stayed reachable
+    /// after leaving a world until the next world started.
+    /// </summary>
+    public static void Dispose()
+    {
+        try { _handles.Clear(); } catch { /* best-effort cleanup */ }
+        _bridge           = null;
+        _composeMethod    = null;
+        _warnedNoComposer = false;
+        _composersDumped  = false;
+        _diagCount        = 0;
+    }
 }

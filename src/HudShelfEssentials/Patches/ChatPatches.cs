@@ -109,9 +109,36 @@ internal static class ChatPatches
     private static ShelfBridge? _bridge;
     private static MethodInfo?  _composeMethod;
 
+    // After a GUI scale change VS only recomposes the existing chat
+    // composers, which breaks two things in vanilla:
+    //  - GuiComposer.Compose sizes the static texture to max(old, new),
+    //    so after a scale-down it stays at the larger size. The chat's
+    //    background overlay is drawn taller than the dialog and was being
+    //    clipped by the texture edge; with the oversized texture the
+    //    overflow shows as a band under the input, so the input looks
+    //    pushed up. It only grows, so it never recovers.
+    //  - The history richtext gets a new logical height but the
+    //    scrollbar keeps the old total and offset.
+    // Rebuilding via vanilla's own ComposeChatGuis + UpdateText (what
+    // /debug recomposechat does) creates fresh composers and fixes both.
+    private static Action<object>? _composeChat;
+    private static Action<object>? _updateText;
+    private static double _layoutScale;
+
     private static readonly ConditionalWeakTable<GuiDialog, object> _handles = new();
     private const int  DiagLimit = 4;
     private static int _diagCount;
+
+    // Each history composer's offset from the main composer, measured on
+    // the vanilla layout in the latest ComposeChatGuis. ReapplyPosition
+    // used to re-measure from the live bounds, but after a window resize
+    // or fullscreen toggle VS can re-anchor the composers independently,
+    // so the live delta was wrong and the history text drifted off the
+    // left edge while the frame stayed put. Stored in logical (unscaled)
+    // pixels: a GUI scale change repositions chat through HudShelf
+    // without a fresh ComposeChatGuis, so screen-pixel deltas would be
+    // at the old scale and split the history text from the frame.
+    private static readonly Dictionary<string, (double Dx, double Dy)> _vanillaDeltas = new(StringComparer.Ordinal);
 
     /// <summary>One-shot guard for the Composers-key diagnostic dump.</summary>
     private static bool _composersDumped;
@@ -136,6 +163,14 @@ internal static class ChatPatches
             PatchLogger.Info($"'{type.Name}': ComposeChatGuis not found.");
             return false;
         }
+
+        _composeChat = HudShelf.Essentials.Util.FastAccess.Invoker(_composeMethod);
+        _updateText = HudShelf.Essentials.Util.FastAccess.Invoker(type.GetMethod(
+            "UpdateText",
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+            null, Type.EmptyTypes, null));
+        if (_updateText == null)
+            PatchLogger.Info($"'{type.Name}': UpdateText not found; chat history won't resync after a GUI scale change.");
 
         var self = typeof(ChatPatches);
         harmony.Patch(_composeMethod, postfix: new HarmonyMethod(self, nameof(ComposeChatGuis_Postfix)));
@@ -177,12 +212,15 @@ internal static class ChatPatches
             double mainVanillaAbsX = main.Bounds.absX;
             double mainVanillaAbsY = main.Bounds.absY;
             var deltas = new List<(GuiComposer composer, double dx, double dy)>(histories.Count);
+            double s = CurrentScale();
+            _layoutScale = s;
+            _vanillaDeltas.Clear();
             foreach (var (key, history) in histories)
             {
-                deltas.Add((
-                    history,
-                    history.Bounds.absX - mainVanillaAbsX,
-                    history.Bounds.absY - mainVanillaAbsY));
+                double dx = history.Bounds.absX - mainVanillaAbsX;
+                double dy = history.Bounds.absY - mainVanillaAbsY;
+                deltas.Add((history, dx, dy));
+                _vanillaDeltas[key] = (dx / s, dy / s);
             }
 
             if (!EnsureRegistered(__instance, main))
@@ -289,22 +327,39 @@ internal static class ChatPatches
             var main = TryGetMain(hud);
             if (main == null) return;
 
+            // After a GUI scale change this runs before VS recomposes chat,
+            // so the cached size is still at the old scale. Recalculate
+            // first; Alignment is None after our first write, so this only
+            // refreshes size and absX/absY.
+            main.Bounds.CalcWorldBounds();
+
             if (!_bridge.TryComputeAbsoluteTarget(handle, main.Bounds.OuterWidth, main.Bounds.OuterHeight,
                 out double mainTargetX, out double mainTargetY)) return;
 
+            double s = CurrentScale();
             var histories = SnapshotHistoryComposers(hud);
-            // Capture deltas RELATIVE TO MAIN'S CURRENT position (which
-            // may already be our previous-applied position, not vanilla).
-            // The delta is layout-invariant, so this is still correct.
+            // Prefer the deltas measured on the vanilla layout; fall back
+            // to the live delta only for a composer added since then.
             double mainAbsX = main.Bounds.absX;
             double mainAbsY = main.Bounds.absY;
             var deltas = histories.Select(h =>
-                (h.composer, dx: h.composer.Bounds.absX - mainAbsX, dy: h.composer.Bounds.absY - mainAbsY)).ToList();
+                _vanillaDeltas.TryGetValue(h.key, out var d)
+                    ? (h.composer, dx: d.Dx * s, dy: d.Dy * s)
+                    : (h.composer, dx: h.composer.Bounds.absX - mainAbsX, dy: h.composer.Bounds.absY - mainAbsY))
+                .ToList();
 
             ApplyToBounds(main.Bounds, mainTargetX, mainTargetY);
             foreach (var (composer, dx, dy) in deltas)
             {
                 ApplyToBounds(composer.Bounds, mainTargetX + dx, mainTargetY + dy);
+            }
+
+            // HudShelf calls this on a GUI scale change. Rebuild the chat
+            // shortly after, outside the render pass (see _composeChat).
+            if (_composeChat != null && _updateText != null && Math.Abs(s - _layoutScale) > 1e-6)
+            {
+                _layoutScale = s;
+                main.Api.Event.RegisterCallback(_ => ResyncHistory(hud), 100, permittedWhilePaused: true);
             }
         }
         catch (Exception ex) { PatchLogger.Warn(nameof(ReapplyPosition), ex); }
@@ -318,12 +373,34 @@ internal static class ChatPatches
     /// differs per composer because their heights differ even with
     /// the same LeftBottom anchor).
     /// </summary>
+    private static void ResyncHistory(GuiDialog hud)
+    {
+        try
+        {
+            // Keep a half-typed message across the rebuild.
+            string? typed = TryGetMain(hud)?.GetChatInput("chatinput")?.GetText();
+
+            _composeChat?.Invoke(hud);   // postfix re-applies the HudShelf position
+            _updateText?.Invoke(hud);
+
+            if (!string.IsNullOrEmpty(typed))
+                TryGetMain(hud)?.GetChatInput("chatinput")?.SetValue(typed);
+        }
+        catch (Exception ex) { PatchLogger.Warn(nameof(ResyncHistory), ex); }
+    }
+
+    private static double CurrentScale()
+    {
+        double s = Vintagestory.API.Config.RuntimeEnv.GUIScale;
+        return s > 0 ? s : 1;
+    }
+
     private static void ApplyToBounds(ElementBounds bounds, double targetAbsX, double targetAbsY)
     {
-        double scale = bounds.fixedWidth > 0
-            ? bounds.OuterWidth / bounds.fixedWidth
-            : Vintagestory.API.Config.RuntimeEnv.GUIScale;
-        if (scale <= 0) scale = 1;
+        // CalcWorldBounds scales fixedX by exactly GUIScale. The old
+        // OuterWidth/fixedWidth ratio included padding and was stale
+        // right after a scale change.
+        double scale = CurrentScale();
 
         bounds.Alignment    = EnumDialogArea.None;
         bounds.fixedOffsetX = 0;
@@ -387,6 +464,10 @@ internal static class ChatPatches
     public static void Dispose()
     {
         try { _handles.Clear(); } catch { /* best-effort cleanup */ }
+        _vanillaDeltas.Clear();
+        _composeChat     = null;
+        _updateText      = null;
+        _layoutScale     = 0;
         _diagCount       = 0;
         _composersDumped = false;
         _composeMethod   = null;

@@ -4,12 +4,12 @@
   "name": "Hud Shelf: Essentials",
   "authors": ["Elocrypt"],
   "description": "Brings vanilla HUD elements (hotbar, health/satiety, coordinates) into the HudShelf ecosystem. Drag them anywhere; positions persist. Detects HudUI and bridges its dialogs in place of vanilla when present, with per-bar dragging on HudUI 1.1.1+.",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "side": "Client",
   "requiredOnClient": true,
   "requiredOnServer": false,
   "dependencies": {
-    "game": "1.22.0",
-    "hudshelf": ""
+    "game": "1.22.7",
+    "hudshelf": "0.3.3"
   }
 }

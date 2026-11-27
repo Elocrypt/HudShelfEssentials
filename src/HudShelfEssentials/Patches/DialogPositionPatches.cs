@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
+using HudShelf.Essentials.Layout;
 using HudShelf.Essentials.Persistence;
 using Vintagestory.API.Client;
 
@@ -59,24 +60,23 @@ namespace HudShelf.Essentials.Patches;
 ///      genuinely transient (confirm-remapping). Restoring positions
 ///      for these would either look broken or be pointless.
 ///
-/// Modded dialogs that subclass <c>GuiDialog</c> are NOT filtered out.
-/// Position persistence applies to them automatically as a side effect
-/// of the base-method patch — by design, because that's exactly the
-/// "any moveable dialog" surface we're targeting.
+/// Three-tier behavior
+/// ===================
 ///
-/// Two-tier behavior
-/// =================
-///
-/// Dialogs split into two categories based on whether they have a
-/// non-null <c>ToggleKeyCombinationCode</c>:
+/// <see cref="DialogClassifier"/> sorts every dialog into one of:
 ///
 ///   * SINGLETON dialogs (toggle code set): inventory, character sheet,
 ///     macro editor, etc. — hotkey-toggleable, at most one instance
 ///     open at once. Position is saved on close, restored on open.
-///     The "old" behavior of this class.
 ///
-///   * SPAWN-STYLE dialogs (no toggle code): chests, crafting tables,
-///     looted entity inventories, etc. — interaction-spawned, often
+///   * VANILLA dialogs (no toggle code, not a known container): World
+///     Edit panels, modded config windows, confirmations. Left alone.
+///     Before 0.5.2 these were treated as spawn-style and cascaded with
+///     the chests, which moved them on every open.
+///
+///   * SPAWN-STYLE (container) dialogs: subclasses of
+///     <c>GuiDialogBlockEntity</c> or <c>GuiDialogCreatureContents</c> —
+///     chests, crafting tables, looted creatures. Interaction-spawned, often
 ///     several open at the same time. The saved position becomes an
 ///     ANCHOR: the first instance opens there; simultaneously-open
 ///     siblings cascade as a vertical column WoW-bag style. Each new
@@ -152,6 +152,9 @@ internal static class DialogPositionPatches
         "GuiDialogConfirmRemapping",
     };
 
+    // Classification is per type and never changes, so it's computed once.
+    private static readonly Dictionary<Type, bool> _isContainerType = new();
+
     // Diagnostic budget: log the first few save/restore round-trips (at
     // debug level) to verify composers are targeted on the right dialogs.
     private const int  DiagLimit = 5;
@@ -174,8 +177,13 @@ internal static class DialogPositionPatches
     // column is taller than the screen.
     private const double DefaultStepHeight = 200.0;
     private const double DefaultStepWidth  = 300.0;
-    private const double RowGap            =   6.0;
-    private const double ColumnGap         =  12.0;
+
+    // Reused across layouts (main thread only) so packing doesn't allocate.
+    private static readonly List<GuiDialog>   _packDialogs = new();
+    private static readonly List<double>      _packWidths  = new();
+    private static readonly List<double>      _packHeights = new();
+    private static readonly List<CascadeSlot> _packSlots   = new();
+    private static readonly Predicate<WeakReference<GuiDialog>> IsDead = wr => !wr.TryGetTarget(out _);
 
     // Column-wrap direction. Left (default) suits ultrawide setups
     // where the saved anchor typically lives toward screen-right —
@@ -319,20 +327,17 @@ internal static class DialogPositionPatches
             if (IsImmersiveMouseMode()) return;
             if (ShouldSkip(__instance)) return;
 
+            // Singletons restore on open / save on close; containers also
+            // cascade; anything else is left vanilla.
+            var kind = Classify(__instance);
+            if (kind == DialogKind.Vanilla) return;
+            bool isSpawnStyle = kind == DialogKind.Container;
+
             var dialogKey = ResolveDialogKey(__instance);
             if (string.IsNullOrEmpty(dialogKey)) return;
 
             var composers = __instance.Composers;
             if (composers == null) return;
-
-            // SINGLETON vs SPAWN-STYLE discrimination: ToggleKeyCombinationCode
-            // is non-null/non-empty for hotkey-toggleable dialogs (inventory,
-            // character sheet, macro editor) — those keep the per-type
-            // restore-on-open / save-on-close behavior with no cascade.
-            // It's null/empty for spawn-style dialogs (chests, crafting tables,
-            // looted entities) — those get registered in the type's live list
-            // and laid out as a cascade column in pass 2 below.
-            bool isSpawnStyle = string.IsNullOrEmpty(__instance.ToggleKeyCombinationCode);
 
             // Opt-out: with block-dialog cascade disabled, spawn-style
             // dialogs are left fully vanilla — no restore, no anchor, no
@@ -487,13 +492,15 @@ internal static class DialogPositionPatches
             }
             if (ShouldSkip(__instance)) return;
 
+            var kind = Classify(__instance);
+            if (kind == DialogKind.Vanilla) return;
+            bool isSpawnStyle = kind == DialogKind.Container;
+
             var dialogKey = ResolveDialogKey(__instance);
             if (string.IsNullOrEmpty(dialogKey)) return;
 
             var composers = __instance.Composers;
             if (composers == null) return;
-
-            bool isSpawnStyle = string.IsNullOrEmpty(__instance.ToggleKeyCombinationCode);
 
             // Opt-out mirror of TryOpen: spawn-style dialogs are vanilla
             // when cascade is disabled, so there's nothing to write back or
@@ -591,6 +598,20 @@ internal static class DialogPositionPatches
         if (!string.IsNullOrEmpty(code)) return code;
 
         return dialog.GetType().FullName ?? dialog.GetType().Name;
+    }
+
+    private static DialogKind Classify(GuiDialog dialog)
+    {
+        if (!string.IsNullOrEmpty(dialog.ToggleKeyCombinationCode)) return DialogKind.Singleton;
+
+        var type = dialog.GetType();
+        if (!_isContainerType.TryGetValue(type, out var isContainer))
+        {
+            isContainer = DialogClassifier.Classify(null, DialogClassifier.TypeChain(type)) == DialogKind.Container;
+            _isContainerType[type] = isContainer;
+        }
+
+        return isContainer ? DialogKind.Container : DialogKind.Vanilla;
     }
 
     private static bool ShouldSkip(GuiDialog dialog)
@@ -763,7 +784,7 @@ internal static class DialogPositionPatches
             list = new List<WeakReference<GuiDialog>>();
             _liveDialogs[type] = list;
         }
-        list.RemoveAll(wr => !wr.TryGetTarget(out _));
+        list.RemoveAll(IsDead);
 
         int existing = FindIndexIn(list, dialog);
         if (existing >= 0) return existing;
@@ -915,23 +936,19 @@ internal static class DialogPositionPatches
         var result = default(CascadePlacement);
         if (!_liveDialogs.TryGetValue(dialogType, out var list)) return result;
 
-        list.RemoveAll(wr => !wr.TryGetTarget(out _));
+        list.RemoveAll(IsDead);
         if (list.Count == 0) return result;
 
         // Resolve + measure every live dialog (logical px, each its own
-        // footprint). Parallel lists keep index ↔ dialog correspondence
-        // through both packing passes.
-        var dialogs = new List<GuiDialog>(list.Count);
-        var widths  = new List<double>(list.Count);
-        var heights = new List<double>(list.Count);
+        // footprint). Parallel lists keep index <-> dialog correspondence.
+        _packDialogs.Clear(); _packWidths.Clear(); _packHeights.Clear();
         foreach (var wr in list)
         {
             if (!wr.TryGetTarget(out var d) || d.Composers == null) continue;
             MeasureDialogLogical(d, guiScale, out double dw, out double dh);
-            dialogs.Add(d); widths.Add(dw); heights.Add(dh);
+            _packDialogs.Add(d); _packWidths.Add(dw); _packHeights.Add(dh);
         }
-        int n = dialogs.Count;
-        if (n == 0) return result;
+        if (_packDialogs.Count == 0) return result;
 
         // Screen extent (logical). Falls back to a ~4-dialog screen if the
         // render frame isn't readable yet (e.g. very early in open).
@@ -942,79 +959,28 @@ internal static class DialogPositionPatches
 
         double anchorXLogical = anchorAbsX / guiScale;
         double anchorYLogical = anchorAbsY / guiScale;
-        int    dirSign        = _wrapDirection == CascadeWrapDirection.Right ? 1 : -1;
 
-        // Phase 1 — assign dialogs to columns by their real heights,
-        // wrapping when the next dialog wouldn't fit in the screen height.
-        var columns = new List<List<int>>();
-        var current = new List<int>();
-        double colH = 0;
-        for (int i = 0; i < n; i++)
+        CascadeLayout.Pack(
+            _packWidths, _packHeights,
+            anchorXLogical, anchorYLogical,
+            screenWLogical, screenHLogical,
+            wrapRight: _wrapDirection == CascadeWrapDirection.Right,
+            _packSlots);
+
+        for (int i = 0; i < _packSlots.Count; i++)
         {
-            double add = current.Count == 0 ? heights[i] : RowGap + heights[i];
-            if (current.Count > 0 && colH + add > screenHLogical)
-            {
-                columns.Add(current);
-                current = new List<int>();
-                colH    = 0;
-                add     = heights[i];
-            }
-            current.Add(i);
-            colH += add;
-        }
-        if (current.Count > 0) columns.Add(current);
+            var slot = _packSlots[i];
+            double desiredDx = slot.X - anchorXLogical;
+            double desiredDy = slot.Y - anchorYLogical;
 
-        // Phase 2 — place each column. Top starts at the anchor, shifts up
-        // only as far as needed (never above 0); gaps compress toward 0
-        // when a column is taller than the screen; every dialog is finally
-        // clamped into the viewport.
-        double columnX = anchorXLogical;
-        for (int c = 0; c < columns.Count; c++)
-        {
-            var members = columns[c];
-            double colMaxW = 0, sumH = 0;
-            foreach (int i in members) { if (widths[i] > colMaxW) colMaxW = widths[i]; sumH += heights[i]; }
+            ApplyOffsetTo(_packDialogs[i], desiredDx, desiredDy);
 
-            int    gaps     = Math.Max(0, members.Count - 1);
-            double naturalH = sumH + gaps * RowGap;
-            double gap      = RowGap;
-            double top;
-            if (naturalH <= screenHLogical)
-            {
-                top = Math.Clamp(anchorYLogical, 0, Math.Max(0, screenHLogical - naturalH));
-            }
-            else
-            {
-                top = 0;
-                if (gaps > 0) gap = Math.Max(0, (screenHLogical - sumH) / gaps);
-            }
-
-            double y = top;
-            for (int r = 0; r < members.Count; r++)
-            {
-                int i = members[r];
-
-                double absXL = columnX;
-                double absYL = y;
-                if (screenWLogical > 0 && widths[i]  > 0)
-                    absXL = Math.Clamp(absXL, 0, Math.Max(0, screenWLogical - widths[i]));
-                if (screenHLogical > 0 && heights[i] > 0)
-                    absYL = Math.Clamp(absYL, 0, Math.Max(0, screenHLogical - heights[i]));
-
-                double desiredDx = absXL - anchorXLogical;
-                double desiredDy = absYL - anchorYLogical;
-
-                ApplyOffsetTo(dialogs[i], desiredDx, desiredDy);
-
-                if (dialogOfInterest != null && ReferenceEquals(dialogs[i], dialogOfInterest))
-                    result = new CascadePlacement(c, r, desiredDx, desiredDy, top, columns.Count, members.Count);
-
-                y += heights[i] + gap;
-            }
-
-            columnX += dirSign * (colMaxW + ColumnGap);
+            if (dialogOfInterest != null && ReferenceEquals(_packDialogs[i], dialogOfInterest))
+                result = new CascadePlacement(slot.Column, slot.Row, desiredDx, desiredDy, 0, 0, 0);
         }
 
+        // Don't keep dialogs alive through the reusable buffer.
+        _packDialogs.Clear();
         return result;
     }
 
@@ -1167,6 +1133,8 @@ internal static class DialogPositionPatches
         _cascadeBlockDialogs = true;
         _liveDialogs.Clear();
         _typeAnchor.Clear();
+        _isContainerType.Clear();
+        _packDialogs.Clear();
         // _appliedOffset is a ConditionalWeakTable — no Clear(); entries
         // fall out with their dialog keys on GC.
     }

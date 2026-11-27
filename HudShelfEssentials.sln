@@ -4,6 +4,8 @@ VisualStudioVersion = 18.5.11723.231 stable
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HudShelfEssentials", "HudShelfEssentials.csproj", "{40217F12-31AB-A095-55A6-990EDC0F2B34}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "HudShelfEssentials.Tests", "tests\HudShelfEssentials.Tests\HudShelfEssentials.Tests.csproj", "{7C3E2A41-5B9D-4F6E-9A21-3D8C4B6E1F52}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -14,6 +16,10 @@ Global
 		{40217F12-31AB-A095-55A6-990EDC0F2B34}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{40217F12-31AB-A095-55A6-990EDC0F2B34}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{40217F12-31AB-A095-55A6-990EDC0F2B34}.Release|Any CPU.Build.0 = Release|Any CPU
+		{7C3E2A41-5B9D-4F6E-9A21-3D8C4B6E1F52}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{7C3E2A41-5B9D-4F6E-9A21-3D8C4B6E1F52}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{7C3E2A41-5B9D-4F6E-9A21-3D8C4B6E1F52}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{7C3E2A41-5B9D-4F6E-9A21-3D8C4B6E1F52}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

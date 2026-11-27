@@ -66,6 +66,12 @@ internal static class TrashSlotPatches
 
     private static ShelfBridge? _bridge;
 
+    // Docking: when true, hotbar moves are applied to the trash slot too.
+    private static bool _followHotbar;
+
+    // The trash slot's HudShelf handle, for FollowHotbar. Cleared on Dispose.
+    private static object? _handle;
+
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<HudElement, object> _handles = new();
 
     private static bool _warnedNoComposer;
@@ -75,7 +81,29 @@ internal static class TrashSlotPatches
     private const int  DiagLimit = 6;
     private static int _diagCount;
 
-    public static void Configure(ShelfBridge bridge) => _bridge = bridge;
+    public static void Configure(ShelfBridge bridge, bool followHotbar)
+    {
+        _bridge = bridge;
+        _followHotbar = followHotbar;
+    }
+
+    /// <summary>
+    /// Called by <see cref="HotbarPatches"/> when the vanilla hotbar moves.
+    /// Moves the trash slot by the same screen-pixel delta so it stays
+    /// docked. Goes through HudShelf, so the new position is clamped,
+    /// saved, and re-applied like a drag.
+    /// </summary>
+    internal static void FollowHotbar(double dx, double dy)
+    {
+        if (!_followHotbar || _bridge is null || _handle is null) return;
+        if (Math.Abs(dx) < 0.5 && Math.Abs(dy) < 0.5) return;
+
+        if (!_bridge.TryMoveBy(_handle, dx, dy))
+        {
+            // Older HudShelf: disable rather than retry every move.
+            _followHotbar = false;
+        }
+    }
 
     public static bool TryApply(Harmony harmony)
     {
@@ -211,6 +239,7 @@ internal static class TrashSlotPatches
 
         if (handle == null) return false;
         _handles.Add(hud, handle);
+        _handle = handle;
         PatchLogger.Info(
             $"Registered trash slot (id={IntegrationHudIds.TrashSlot}, " +
             $"outline side={side:0.0}, default offsets=({defaultOffsetX:0.0},{defaultOffsetY:0.0})).");
@@ -373,7 +402,10 @@ internal static class TrashSlotPatches
 
     public static void Dispose()
     {
+        try { _handles.Clear(); } catch { /* best-effort cleanup */ }
         _bridge           = null;
+        _handle           = null;
+        _followHotbar     = false;
         _warnedNoComposer = false;
         _warnedNoSlot     = false;
         _composersDumped  = false;

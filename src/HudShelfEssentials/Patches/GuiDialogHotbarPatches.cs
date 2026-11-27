@@ -79,6 +79,12 @@ internal static class HotbarPatches
     private const int  DiagLimit = 4;
     private static int _diagCount;
 
+    // Last applied HudShelf position, to turn a position change into a
+    // screen-pixel delta for HUDs docked to the hotbar (trash slot).
+    private static string? _lastAnchorName;
+    private static double  _lastNormX, _lastNormY;   // offsets / GUI scale
+    private static bool    _hasLastPosition;
+
     public static void Configure(ShelfBridge bridge) => _bridge = bridge;
 
     public static bool TryApply(Harmony harmony)
@@ -276,6 +282,7 @@ internal static class HotbarPatches
             _bridge.ApplyCurrentPosition(handle, outer);
             composer.Composed = false;
             composer.Compose();
+            TrackMovement(composer, handle, outer.OuterWidth, outer.OuterHeight);
             return;
         }
 
@@ -331,6 +338,8 @@ internal static class HotbarPatches
         composer.Composed = false;
         composer.Compose();
 
+        TrackMovement(composer, handle, inner.OuterWidth, visibleH);
+
         if (_diagCount < DiagLimit)
         {
             _diagCount++;
@@ -344,6 +353,46 @@ internal static class HotbarPatches
                 $"postOuterR=({outer.renderX:0},{outer.renderY:0}) " +
                 $"postInnerR=({inner.renderX:0},{inner.renderY:0})");
         }
+    }
+
+    /// <summary>
+    /// Compare the hotbar's HudShelf position with the last one applied
+    /// and pass the screen-pixel movement on to docked HUDs.
+    /// </summary>
+    /// <remarks>
+    /// Offsets are kept divided by the GUI scale, so a scale change (which
+    /// HudShelf applies to every HUD, the trash slot included) never reads
+    /// as a hotbar move, whichever order the recompose and the conversion
+    /// arrive in. Both positions are resolved at the current screen size,
+    /// so a window resize isn't mistaken for a move either.
+    /// </remarks>
+    private static void TrackMovement(GuiComposer composer, object handle, double hudW, double hudH)
+    {
+        if (_bridge is null) return;
+        if (!_bridge.TryReadPosition(handle, out var name, out var x, out var y)) return;
+
+        double guiScale = Vintagestory.API.Config.RuntimeEnv.GUIScale;
+        if (guiScale <= 0) guiScale = 1;
+        double normX = x / guiScale;
+        double normY = y / guiScale;
+
+        if (_hasLastPosition &&
+            (name != _lastAnchorName ||
+             Math.Abs(normX - _lastNormX) > 0.01 ||
+             Math.Abs(normY - _lastNormY) > 0.01))
+        {
+            double screenW = composer.Api.Render.FrameWidth;
+            double screenH = composer.Api.Render.FrameHeight;
+            var (oldX, oldY) = ShelfBridge.TopLeft(
+                _lastAnchorName, _lastNormX * guiScale, _lastNormY * guiScale, hudW, hudH, screenW, screenH);
+            var (newX, newY) = ShelfBridge.TopLeft(name, x, y, hudW, hudH, screenW, screenH);
+            TrashSlotPatches.FollowHotbar(newX - oldX, newY - oldY);
+        }
+
+        _lastAnchorName  = name;
+        _lastNormX       = normX;
+        _lastNormY       = normY;
+        _hasLastPosition = true;
     }
 
     /// <summary>
@@ -393,5 +442,22 @@ internal static class HotbarPatches
                 if (t != null) return t;
             }
         return null;
+    }
+
+    /// <summary>
+    /// Release static state on unload. Without this the previous world's
+    /// bridge (and through it the client API and world) stayed reachable
+    /// after leaving a world until the next world started.
+    /// </summary>
+    public static void Dispose()
+    {
+        try { _handles.Clear(); } catch { /* best-effort cleanup */ }
+        _bridge           = null;
+        _composeGuisMethod = null;
+        _warnedNoComposer = false;
+        _composersDumped  = false;
+        _diagCount        = 0;
+        _lastAnchorName   = null;
+        _hasLastPosition  = false;
     }
 }

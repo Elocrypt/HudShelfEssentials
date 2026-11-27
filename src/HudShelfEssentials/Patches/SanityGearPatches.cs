@@ -1,11 +1,12 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using HudShelf.Essentials.Bridge;
 using HudShelf.Essentials.Util;
+// HarmonyLib also has a FastAccess class.
+using FastAccess = HudShelf.Essentials.Util.FastAccess;
 using Vintagestory.API.Client;
 using Vintagestory.API.Common;
 using Vintagestory.API.Config;
@@ -182,6 +183,25 @@ internal static class SanityGearPatches
     private static PropertyInfo? _propProjectionMatrix;
     private static PropertyInfo? _propModelViewMatrix;
 
+    // Compiled versions of the members above, used by the per-frame render
+    // override. Reflection Get/SetValue and MethodInfo.Invoke cost a
+    // reflection call and a boxing allocation each, a dozen times a frame.
+    private static System.Func<object, ICoreClientAPI?>? _getCapi;
+    private static System.Func<object, LoadedTexture?>?  _getGearTexture;
+    private static System.Func<object, Matrixf?>?        _getModelMat;
+    private static System.Func<object, double>?          _getGearPosition;
+    private static Action<object, double>?        _setGearPosition;
+    private static Action<object>?                _useShader;
+    private static Action<object>?                _stopShader;
+    private static Action<object, int>?           _setTex2d2D;
+    private static Action<object, float>?         _setGearCounter;
+    private static Action<object, float>?         _setStabilityLevel;
+    private static Action<object, float>?         _setShadeYPos;
+    private static Action<object, int>?           _setGearHeight;
+    private static Action<object, float>?         _setHotbarYPos;
+    private static Action<object, float[]>?       _setProjectionMatrix;
+    private static Action<object, float[]>?       _setModelViewMatrix;
+
     // ---- custom tooltip (m15i) ---------------------------------------------
     //
     // We render our own stability-percentage tooltip in RenderGear_Prefix
@@ -213,18 +233,14 @@ internal static class SanityGearPatches
     // applied every frame. If the renderer reads any of these fields as
     // its "draw or not?" gate, our zero-write each frame keeps it off.
     //
-    // _prefixDiagCount: logs the first few Prefix calls where __instance
-    // is a GuiElementHoverText regardless of match — proves whether the
-    // patched methods fire for hover instances at all.
-    //
     // _hoverFieldClobbers: cached FieldInfos for boolean fields on the
     // hover element type and its bases whose names suggest visibility.
     // Populated once on first acquisition; written false every frame.
     //
     // _hoverInspectedDumped: one-shot guard for the surface-area dump.
     private static FieldInfo[]? _hoverFieldClobbers;
+    private static Action<object, bool>?[]? _hoverFieldSetters; // compiled, per-frame
     private static bool         _hoverInspectedDumped;
-    private static int          _prefixDiagCount;
 
     // m15l: one-shot guards for hover-suppression diagnostics. m15k
     // logs pinpointed the bug to "_suppressedHoverInstance never
@@ -385,9 +401,9 @@ internal static class SanityGearPatches
 
         try
         {
-            var capi        = _fldCapi?.GetValue(hud) as ICoreClientAPI;
-            var gearTexture = _fldGearTexture?.GetValue(hud) as LoadedTexture;
-            var modelMat    = _fldModelMat?.GetValue(hud) as Matrixf;
+            var capi        = _getCapi?.Invoke(hud);
+            var gearTexture = _getGearTexture?.Invoke(hud);
+            var modelMat    = _getModelMat?.Invoke(hud);
             if (capi == null || gearTexture == null || modelMat == null) return true;
 
             double gearW = gearTexture.Width;
@@ -433,21 +449,11 @@ internal static class SanityGearPatches
             // element directly, but our custom tooltip works regardless.
             try
             {
-                object? composersValue =
-                    _fldComposers  != null ? _fldComposers.GetValue(hud) :
-                    _propComposers != null ? _propComposers.GetValue(hud) :
-                    null;
-
-                // m15l: vanilla's `Composers` may not implement non-
-                // generic `System.Collections.IDictionary`. Modern
-                // generic dictionaries (Dictionary<TK,TV>) do, but
-                // custom collection types in VS API may not. m15k logs
-                // confirmed our block silently bailed before
-                // `_suppressedHoverInstance` got assigned even once,
-                // so the cast was failing. Use a tolerant helper that
-                // tries generic IDictionary<string,GuiComposer>, then
-                // non-generic IDictionary, then reflective get_Item.
-                GuiComposer? hotbarComposer = LookupHotbarComposer(composersValue);
+                // GuiDialog.Composers is public API with a string indexer;
+                // no reflection needed.
+                GuiComposer? hotbarComposer = null;
+                try { hotbarComposer = hud.Composers?[HotbarComposerKey]; }
+                catch { /* missing key */ }
 
                 var hoverText = hotbarComposer?.GetHoverText("tempStabHoverText");
 
@@ -462,7 +468,6 @@ internal static class SanityGearPatches
                     _hoverFirstAttemptLogged = true;
                     PatchLogger.Debug(
                         $"DIAG hover suppression first attempt: " +
-                        $"composersValue={(composersValue?.GetType().FullName ?? "(null)")}, " +
                         $"hotbarComposer={(hotbarComposer != null ? "ok" : "(null)")}, " +
                         $"hoverText={(hoverText != null ? "ok hash=" + hoverText.GetHashCode() : "(null)")}");
                 }
@@ -479,7 +484,13 @@ internal static class SanityGearPatches
                     if (!_hoverInspectedDumped)
                     {
                         _hoverInspectedDumped = true;
-                        try { _hoverFieldClobbers = CollectHoverFieldClobbers(hoverText); }
+                        try
+                        {
+                            _hoverFieldClobbers = CollectHoverFieldClobbers(hoverText);
+                            _hoverFieldSetters = new Action<object, bool>?[_hoverFieldClobbers.Length];
+                            for (int fi = 0; fi < _hoverFieldClobbers.Length; fi++)
+                                _hoverFieldSetters[fi] = FastAccess.Setter<bool>(_hoverFieldClobbers[fi]);
+                        }
                         catch (Exception ex) { PatchLogger.Warn("Hover field collect", ex); }
                     }
 
@@ -487,11 +498,11 @@ internal static class SanityGearPatches
                     // suggestive boolean field every frame. If any of
                     // them is the gate the renderer reads, this kills
                     // the empty box. If none are, no harm done.
-                    if (_hoverFieldClobbers != null)
+                    if (_hoverFieldSetters != null)
                     {
-                        foreach (var f in _hoverFieldClobbers)
+                        foreach (var set in _hoverFieldSetters)
                         {
-                            try { f.SetValue(hoverText, false); }
+                            try { set?.Invoke(hoverText, false); }
                             catch { /* ignore per-field */ }
                         }
                     }
@@ -598,8 +609,8 @@ internal static class SanityGearPatches
                 try { prevShader?.Use(); } catch { /* ignore */ }
                 return true;
             }
-            _shaderUse?.Invoke(guigear, null);
-            _propTex2d2D?.SetValue(guigear, gearTexture.TextureId);
+            _useShader!(guigear);
+            _setTex2d2D?.Invoke(guigear, gearTexture.TextureId);
 
             // ---- model matrix construction (HudShelf coords) ----
             //
@@ -621,12 +632,12 @@ internal static class SanityGearPatches
                   + GameMath.Sin(secs / 2f) * 1.5f) / 20f) / 2f;
 
             // gearPosition accumulator (vanilla mutates it conditionally).
-            double gearPosition = Convert.ToDouble(_fldGearPosition!.GetValue(hud) ?? 0.0);
+            double gearPosition = _getGearPosition!(hud);
             if ((stability < 1f && stabVel > 0f) || (stability > 0f && stabVel < 0f))
             {
                 gearPosition += stabVel;
+                _setGearPosition!(hud, gearPosition);
             }
-            _fldGearPosition.SetValue(hud, gearPosition);
 
             modelMat.RotateZ(wobble / 2f + (float)gearPosition + GlobalConstants.GuiGearRotJitter);
 
@@ -658,17 +669,17 @@ internal static class SanityGearPatches
             // band 10 scaled px below ShadeYPos — keeping the same delta
             // preserves the same fade band relative to the gear.
             float shadeY = (float)(targetY + 0.55 * gearH);
-            _propGearCounter?.    SetValue(guigear, secs);
-            _propStabilityLevel?. SetValue(guigear, stability);
-            _propShadeYPos?.      SetValue(guigear, shadeY);
-            _propGearHeight?.     SetValue(guigear, gearTexture.Height);
-            _propHotbarYPos?.     SetValue(guigear, shadeY + (float)GuiElement.scaled(10.0));
-            _propProjectionMatrix?.SetValue(guigear, capi.Render.CurrentProjectionMatrix);
-            _propModelViewMatrix?. SetValue(guigear, modelMat.Values);
+            _setGearCounter?.     Invoke(guigear, secs);
+            _setStabilityLevel?.  Invoke(guigear, stability);
+            _setShadeYPos?.       Invoke(guigear, shadeY);
+            _setGearHeight?.      Invoke(guigear, gearTexture.Height);
+            _setHotbarYPos?.      Invoke(guigear, shadeY + (float)GuiElement.scaled(10.0));
+            _setProjectionMatrix?.Invoke(guigear, capi.Render.CurrentProjectionMatrix);
+            _setModelViewMatrix?. Invoke(guigear, modelMat.Values);
 
             capi.Render.RenderMesh(capi.Gui.QuadMeshRef);
 
-            _shaderStop?.Invoke(guigear, null);
+            _stopShader?.Invoke(guigear);
             try { prevShader?.Use(); } catch { /* ignore */ }
 
             if (_diagCount < DiagLimit)
@@ -726,6 +737,12 @@ internal static class SanityGearPatches
             // gone now that we wrap the accessor in a Func<object?>.
             DiscoverShaderPrograms();
 
+            _getCapi         = FastAccess.Getter<ICoreClientAPI?>(_fldCapi);
+            _getGearTexture  = FastAccess.Getter<LoadedTexture?>(_fldGearTexture);
+            _getModelMat     = FastAccess.Getter<Matrixf?>(_fldModelMat);
+            _getGearPosition = FastAccess.Getter<double>(_fldGearPosition);
+            _setGearPosition = FastAccess.Setter<double>(_fldGearPosition);
+
             // Sanity-check the must-haves. If any of these are missing the
             // VS internals have shifted enough that we should defer to
             // vanilla rather than render garbage.
@@ -741,7 +758,13 @@ internal static class SanityGearPatches
                 _getGuigear       != null &&
                 _shaderUse        != null &&
                 _propTex2d2D      != null &&
-                _propModelViewMatrix != null;
+                _propModelViewMatrix != null &&
+                _getCapi          != null &&
+                _getGearTexture   != null &&
+                _getModelMat      != null &&
+                _getGearPosition  != null &&
+                _setGearPosition  != null &&
+                _useShader        != null;
 
             if (!ok)
             {
@@ -820,7 +843,7 @@ internal static class SanityGearPatches
         _suppressionFiredCount    = 0;
         _hoverFieldClobbers       = null;
         _hoverInspectedDumped     = false;
-        _prefixDiagCount          = 0;
+        _hoverFieldSetters        = null;
         _hoverFirstAttemptLogged  = false;
         _hoverSuppressErrLogged   = false;
     }
@@ -934,90 +957,23 @@ internal static class SanityGearPatches
     /// tracked <c>tempStabHoverText</c> instance. The first time we
     /// suppress, we log it so the log confirms the path actually
     /// executed (vs. just that the patch installed).
-    ///
-    /// m15k diagnostic: also log the first 5 calls where
-    /// <c>__instance</c> is a <c>GuiElementHoverText</c> regardless of
-    /// match. This tells us whether ANY patched render method ever runs
-    /// for a hover-text element — if zero such lines appear, the
-    /// renderer is taking a path we haven't intercepted and we need a
-    /// different attack vector (composer-level, dialog-level, or
-    /// reflection-based state mutation).
     /// </summary>
-    public static bool HoverText_RenderInteractive_Prefix(
-        GuiElement __instance, MethodBase __originalMethod)
+    public static bool HoverText_RenderInteractive_Prefix(GuiElement __instance)
     {
-        bool suppress = _suppressedHoverInstance != null
-                     && ReferenceEquals(__instance, _suppressedHoverInstance);
-        if (suppress && _suppressionFiredCount < 1)
+        // Patched on GuiElement base render methods, so this runs for every
+        // GUI element drawn each frame: keep the common path to one
+        // null check.
+        var suppressed = _suppressedHoverInstance;
+        if (suppressed == null || !ReferenceEquals(__instance, suppressed)) return true;
+
+        if (_suppressionFiredCount < 1)
         {
             _suppressionFiredCount++;
             PatchLogger.Debug(
                 "DIAG tempStabHoverText suppression prefix fired for the first time " +
                 "— empty box should be gone.");
         }
-        if (_prefixDiagCount < 5
-            && __instance != null
-            && __instance.GetType().Name == "GuiElementHoverText")
-        {
-            _prefixDiagCount++;
-            PatchLogger.Debug(
-                $"DIAG hover-prefix call #{_prefixDiagCount}: " +
-                $"method={__originalMethod?.DeclaringType?.Name}.{__originalMethod?.Name} " +
-                $"__instance.hashCode={__instance.GetHashCode()} " +
-                $"suppressedRef.hashCode={_suppressedHoverInstance?.GetHashCode().ToString() ?? "(null)"} " +
-                $"match={suppress}");
-        }
-        return !suppress;
-    }
-
-    /// <summary>
-    /// Tolerant access to <c>HudHotbar.Composers["hotbar"]</c> for
-    /// hover-element lookup. m15k logs showed our previous
-    /// <c>is IDictionary composers</c> cast silently failing, leaving
-    /// <c>_suppressedHoverInstance</c> permanently null. The vanilla
-    /// <c>Composers</c> dictionary type isn't guaranteed to implement
-    /// the legacy non-generic <c>System.Collections.IDictionary</c>
-    /// across VS versions, so we try three shapes in order:
-    /// generic <c>IDictionary&lt;string, GuiComposer&gt;</c>, then
-    /// non-generic <c>IDictionary</c>, then reflective <c>get_Item</c>.
-    /// First match wins. Returns <c>null</c> if every attempt misses —
-    /// caller logs that case via the m15l first-attempt diagnostic.
-    /// </summary>
-    private static GuiComposer? LookupHotbarComposer(object? composersValue)
-    {
-        if (composersValue == null) return null;
-
-        if (composersValue is IDictionary<string, GuiComposer> generic
-            && generic.TryGetValue(HotbarComposerKey, out var c1))
-        {
-            return c1;
-        }
-
-        if (composersValue is IDictionary nonGeneric)
-        {
-            try
-            {
-                return nonGeneric[HotbarComposerKey] as GuiComposer;
-            }
-            catch { /* fall through to reflection */ }
-        }
-
-        // Reflective fallback: many custom dictionary types still
-        // expose a string-keyed get_Item indexer even when they don't
-        // implement the standard interfaces.
-        var t = composersValue.GetType();
-        var indexer = t.GetMethod(
-            "get_Item",
-            BindingFlags.Instance | BindingFlags.Public,
-            null,
-            new[] { typeof(string) },
-            null);
-        if (indexer != null)
-        {
-            try { return indexer.Invoke(composersValue, new object[] { HotbarComposerKey }) as GuiComposer; }
-            catch { /* swallow; outer caller logs */ }
-        }
-        return null;
+        return false;
     }
 
     /// <summary>
@@ -1141,8 +1097,7 @@ internal static class SanityGearPatches
                     if (prop.PropertyType != guigearType) continue;
                     if (!prop.CanRead) continue;
                     _shaderProgramsType = t;
-                    var propCapture = prop; // closure-safety, although prop is already loop-scoped
-                    _getGuigear = () => propCapture.GetValue(null);
+                    _getGuigear = FastAccess.StaticGetter(prop);
                     PatchLogger.Info(
                         $"Located shader accessor: {t.FullName}.{prop.Name} (static property).");
                     BindGuigearMembers(guigearType);
@@ -1154,8 +1109,7 @@ internal static class SanityGearPatches
                 {
                     if (fld.FieldType != guigearType) continue;
                     _shaderProgramsType = t;
-                    var fldCapture = fld;
-                    _getGuigear = () => fldCapture.GetValue(null);
+                    _getGuigear = FastAccess.StaticGetter(fld);
                     PatchLogger.Info(
                         $"Located shader accessor: {t.FullName}.{fld.Name} (static field).");
                     BindGuigearMembers(guigearType);
@@ -1189,6 +1143,17 @@ internal static class SanityGearPatches
         _propHotbarYPos       = guigearType.GetProperty("HotbarYPos",       BFI);
         _propProjectionMatrix = guigearType.GetProperty("ProjectionMatrix", BFI);
         _propModelViewMatrix  = guigearType.GetProperty("ModelViewMatrix",  BFI);
+
+        _useShader           = FastAccess.Invoker(_shaderUse);
+        _stopShader          = FastAccess.Invoker(_shaderStop);
+        _setTex2d2D          = FastAccess.Setter<int>(_propTex2d2D);
+        _setGearCounter      = FastAccess.Setter<float>(_propGearCounter);
+        _setStabilityLevel   = FastAccess.Setter<float>(_propStabilityLevel);
+        _setShadeYPos        = FastAccess.Setter<float>(_propShadeYPos);
+        _setGearHeight       = FastAccess.Setter<int>(_propGearHeight);
+        _setHotbarYPos       = FastAccess.Setter<float>(_propHotbarYPos);
+        _setProjectionMatrix = FastAccess.Setter<float[]>(_propProjectionMatrix);
+        _setModelViewMatrix  = FastAccess.Setter<float[]>(_propModelViewMatrix);
     }
 
     private static FieldInfo? FindField(Type t, string name)

@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using HarmonyLib;
 using HudShelf.Essentials.Bridge;
 using HudShelf.Essentials.Config;
@@ -18,7 +19,7 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
     private const string HarmonyId = "hudshelfessentials.harmony";
 
     /// <summary>Build identifier — bump on every handoff so logs identify the build.</summary>
-    private const string BuildTag = "v0.5.1";
+    private const string BuildTag = "v0.5.2";
 
     private Harmony?     _harmony;
     private ShelfBridge? _bridge;
@@ -85,7 +86,9 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         CoordsPatches.Configure(_bridge);
         MinimapPatches.Configure(_bridge);
         ChatPatches.Configure(_bridge);
-        TrashSlotPatches.Configure(_bridge);
+        // Docking follows the vanilla hotbar only; HudUI's hotbar is a
+        // different dialog with its own patch.
+        TrashSlotPatches.Configure(_bridge, config.TrashSlotFollowsHotbar && !hudUiActive);
 
         if (config.PersistDialogPositions)
         {
@@ -170,7 +173,7 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
 
         if (anyActive)
         {
-            var active = string.Join(", ",
+            var active = string.Join(", ", new[] {
                 hotbarOk      ? "hotbar"           : null,
                 statbarOk     ? "statbars"         : null,
                 blockInfoOk   ? "block-info"       : null,
@@ -182,8 +185,8 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
                 minimapOk     ? "minimap"          : null,
                 chatOk        ? "chat"             : null,
                 dialogPosOk   ? "dialog-positions" : null,
-                trashSlotOk   ? "trash-slot"       : null)
-                .Trim(' ', ',');
+                trashSlotOk   ? "trash-slot"       : null,
+            }.Where(n => n is not null));
             var dragNote = hitTesterOk
                 ? "with HitTester fallback"
                 : "WITHOUT HitTester fallback — drag clicks may not register";
@@ -212,6 +215,10 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
 
     public override void Dispose()
     {
+        try { HotbarPatches.Dispose();              } catch { /* best-effort cleanup */ }
+        try { StatbarPatches.Dispose();             } catch { /* best-effort cleanup */ }
+        try { BlockInfoPatches.Dispose();           } catch { /* best-effort cleanup */ }
+        try { HudShelfPatches.Dispose();            } catch { /* best-effort cleanup */ }
         try { SanityGearPatches.Dispose();          } catch { /* best-effort cleanup */ }
         try { CoordsPatches.Dispose();              } catch { /* best-effort cleanup */ }
         try { MinimapPatches.Dispose();             } catch { /* best-effort cleanup */ }
@@ -226,5 +233,6 @@ public sealed class HudShelfEssentialsModSystem : ModSystem
         catch { /* best-effort cleanup */ }
         _harmony = null;
         _bridge  = null;
+        _dialogStore = null;
     }
 }

@@ -9,7 +9,83 @@ saved position keys; those are called out below when they happen.
 
 ## [Unreleased]
 
-(Nothing parked.)
+## [0.5.2] — 2026/11/27
+
+### Added
+- **Trash slot follows the hotbar.** With RedSpecsTrashSlot installed,
+  moving the hotbar (drag, nudge, reset) now moves the trash slot by the
+  same amount, so it stays docked next to it as the trash mod intended.
+  It can still be dragged on its own. New config flag
+  `TrashSlotFollowsHotbar` (default `true`); set to `false` for the
+  0.5.1 fully independent behavior. Vanilla hotbar only; ignored when
+  HudUI replaces the hotbar.
+- Unit tests (`tests/HudShelfEssentials.Tests`) for the cascade packer
+  and the dialog classifier, both moved into VS-free classes under
+  `src/HudShelfEssentials/Layout/`.
+
+### Fixed
+- **World Edit panels no longer drift.** The World Edit toolbar, tool
+  options, settings and controls panels are generic `GuiJsonDialog`
+  windows with no toggle hotkey, so they were treated as spawn-style
+  dialogs: they shared one saved position and were stacked into the
+  chest cascade, which moved them further up (or off screen) each time
+  World Edit was opened.
+- **Only real containers are cascaded.** The root cause of the above:
+  every window without a hotkey was treated like a chest. The cascade
+  now applies only to block-entity windows (`GuiDialogBlockEntity`
+  subclasses, vanilla or modded) and looted creature inventories
+  (`GuiDialogCreatureContents`). Other hotkey-less windows (mod config
+  dialogs, confirmations) are left entirely to the game.
+- **Chat no longer slides off-screen after a fullscreen toggle.** The
+  chat history text was re-positioned using its live offset from the chat
+  frame, which a window resize could leave out of step, so after
+  switching fullscreen modes the text ended up off the left edge while
+  the frame stayed put. The offsets measured on the vanilla layout are
+  now reused.
+- **Vanilla HUDs keep their layout when the GUI scale changes** (with
+  HudShelf 0.3.3, which now converts positions on a scale change). The
+  trash slot doesn't treat that conversion as a hotbar move.
+- **Chat history stays inside the chat frame when the GUI scale
+  changes.** The history offsets were kept in screen pixels from the
+  last compose, so after a scale change the text was placed at the old
+  scale's spacing. They're now stored unscaled, and the chat's size is
+  refreshed before it's repositioned.
+- **Chat input no longer looks pushed up after lowering the GUI scale.**
+  On a scale change the game only redraws the existing chat, keeping its
+  background texture at the largest size it has ever been, so an extra
+  band of background showed under the input (a vanilla quirk). The chat
+  is now rebuilt after a scale change, the same as `/debug recomposechat`.
+  A half-typed message is kept.
+- Startup log listed empty entries (`, , ,`) for integrations that
+  weren't active.
+- **Leaving a world no longer keeps it in memory.** The hotbar, statbar
+  and block-info patches held the previous session's bridge (and with it
+  the client API and world) in static fields until the next world
+  started. They now release it on unload like the other patches.
+
+### Changed
+- Built and tested against Vintage Story 1.22.7; `modinfo.json` game
+  dependency raised to 1.22.7. All vanilla patch targets verified
+  against the 1.22.7 sources.
+- Requires HudShelf 0.3.3 or newer. HudShelf now hit-tests HUDs without
+  a single composer itself, so Essentials no longer patches HudShelf's
+  `HitTester` (the patch is still applied on older HudShelf builds).
+- **Per-frame cost reduced.**
+  - Reading a HUD's HudShelf position (done every frame for the sanity
+    gear and HudUI bars) uses a compiled accessor instead of reflection,
+    which also allocated a string per read.
+  - The sanity-gear render override uses compiled field, property and
+    shader accessors instead of a dozen reflection calls a frame, and
+    reads the hotbar composer through the public API.
+  - The hover-text suppression prefix, which runs for every GUI element
+    drawn, no longer does a type-name check per element.
+  - HudUI dialogs' `WindowPos` and root size are set and read through
+    compiled accessors instead of a reflected constructor call and boxed
+    values each frame.
+- Closing a dialog that wasn't moved no longer rewrites the dialog
+  position file.
+- `build/package.ps1` reads `modinfo.json` from the repo root and
+  refuses to package if the DLL's file version doesn't match it.
 
 ## [0.5.1] — 2026/05/31
 

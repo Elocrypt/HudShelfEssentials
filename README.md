@@ -17,7 +17,7 @@ anywhere; positions persist across sessions.
 [![CI](https://github.com/Elocrypt/HudShelfEssentials/actions/workflows/ci.yml/badge.svg)](https://github.com/Elocrypt/HudShelfEssentials/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Elocrypt/HudShelfEssentials?include_prereleases)](https://github.com/Elocrypt/HudShelfEssentials/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![VS 1.22.0](https://img.shields.io/badge/Vintage%20Story-1.22.0-purple)](https://www.vintagestory.at/)
+[![VS 1.22.7](https://img.shields.io/badge/Vintage%20Story-1.22.7-purple)](https://www.vintagestory.at/)
 
 </div>
 
@@ -109,12 +109,18 @@ read once at startup).
   suits ultrawide setups where the anchor sits toward screen-right;
   `Right` mirrors it for anchors on the left. No effect when
   `CascadeBlockDialogs` is `false`.
+- `TrashSlotFollowsHotbar` (bool, default `true`) — with
+  [RedSpecsTrashSlot](https://mods.vintagestory.at/redspecstrashslot)
+  installed, moving the hotbar moves the trash slot by the same amount,
+  so it stays docked beside it. The trash slot can still be dragged on
+  its own; set to `false` to make it fully independent. No effect when
+  HudUI replaces the hotbar.
 
 ### Dialog cascade behavior
 
-Dialogs without a hotkey toggle — chests, crafting tables, looted
-entity inventories, and similar interaction-spawned windows — share a
-single saved position per type, used as an **anchor**. The first one
+Container windows — chests, crafting tables, looted creature
+inventories, and any other block-entity window, vanilla or modded —
+share a single saved position per type, used as an **anchor**. The first one
 opens at the anchor; each additional one of the same type opens
 directly below the previous, like a stack of bags, stacked by each
 window's own height so mixed sizes (chest, trunk, vessel) pack flush
@@ -129,7 +135,9 @@ remembered spot doesn't drift no matter which one you close. On a
 brand-new config the first batch anchors at wherever the first window
 opens, so it arranges cleanly even before you've placed an anchor by
 hand. Hotkey-toggleable dialogs (inventory, character sheet, etc.) are
-not cascaded — each simply reopens where you last left it.
+not cascaded — each simply reopens where you last left it. Other windows
+without a hotkey (World Edit panels, mod config windows, confirmations)
+are left entirely to the game.
 
 To turn the cascade off entirely (leaving block windows vanilla) set
 `CascadeBlockDialogs` to `false`; to disable position memory for
@@ -144,9 +152,9 @@ mode otherwise leaves storage windows off-screen.
 
 <!-- COMPATIBILITY (hand-maintained - do not auto-overwrite) -->
 - Vintage Story 1.22.0+
-- [HudShelf](https://mods.vintagestory.at/hudshelf) — required
+- [HudShelf](https://mods.vintagestory.at/hudshelf) 0.3.3+ — required
 - Client-side only
-- Built against .NET 10 / C# 12 (build-from-source requirement; the
+- Built against .NET 10 / latest C# (build-from-source requirement; the
   shipped build runs on the runtime bundled with Vintage Story)
 <!-- /COMPATIBILITY -->
 

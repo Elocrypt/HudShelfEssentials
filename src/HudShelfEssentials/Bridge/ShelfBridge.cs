@@ -72,13 +72,19 @@ internal sealed class ShelfBridge
     private readonly System.Collections.Generic.Dictionary<string, object> _anchorCache = new();
     private object?     _anchorBottomCenter;
 
-    // Per-frame reflection cache for ApplyCurrentPosition.
-    private PropertyInfo? _currentPositionProp;
-    private bool          _hudPositionInspected;
-    private PropertyInfo? _hudPosAnchor;
-    private PropertyInfo? _hudPosOffsetX;
-    private PropertyInfo? _hudPosOffsetY;
-    private bool          _applyWarnedOnce;
+    // Per-frame position reader. Several patches call
+    // TryComputeAbsoluteTarget every frame (sanity gear, HudUI bars), so
+    // reading HudPosition goes through a compiled delegate instead of
+    // PropertyInfo.GetValue + enum ToString, which boxed and allocated a
+    // string per call. Built lazily from the handle's runtime type.
+    private Func<object, (int Anchor, double OffsetX, double OffsetY)>? _readPosition;
+    private string[]? _anchorNames;     // HudAnchor value -> name
+    private bool      _readerBuildFailed;
+    private bool      _applyWarnedOnce;
+
+    // IRegisteredHud.MoveBy(dx, dy), HudShelf 0.3.3+. Null on older HudShelf.
+    private Action<object, double, double>? _moveBy;
+    private bool _moveByResolved;
 
     public bool IsAvailable { get; private set; }
 
@@ -286,45 +292,13 @@ internal sealed class ShelfBridge
 
         try
         {
-            _currentPositionProp ??= handle.GetType().GetProperty("CurrentPosition");
-            var currentPos = _currentPositionProp?.GetValue(handle);
-            if (currentPos == null) return false;
-
-            if (!_hudPositionInspected)
-            {
-                _hudPositionInspected = true;
-                var posType = currentPos.GetType();
-                var members = string.Join(", ",
-                    posType.GetProperties().Select(p => $"{p.Name}:{p.PropertyType.Name}"));
-                _capi.Logger.Notification(
-                    "[HudShelfEssentials] HudPosition properties = {0}", members);
-
-                _hudPosAnchor  = posType.GetProperty("Anchor");
-                _hudPosOffsetX = posType.GetProperty("OffsetX");
-                _hudPosOffsetY = posType.GetProperty("OffsetY");
-
-                if (_hudPosAnchor == null || _hudPosOffsetX == null || _hudPosOffsetY == null)
-                {
-                    _capi.Logger.Warning(
-                        "[HudShelfEssentials] HudPosition is missing one of Anchor/OffsetX/OffsetY — " +
-                        "drag positions will not apply.");
-                }
-            }
-
-            if (_hudPosAnchor == null || _hudPosOffsetX == null || _hudPosOffsetY == null)
+            if (!TryReadPosition(handle, out var anchorName, out var offsetX, out var offsetY))
                 return false;
-
-            var anchorName = _hudPosAnchor.GetValue(currentPos)?.ToString();
-            var offsetX    = Convert.ToDouble(_hudPosOffsetX.GetValue(currentPos));
-            var offsetY    = Convert.ToDouble(_hudPosOffsetY.GetValue(currentPos));
 
             double screenW = _capi.Render.FrameWidth;
             double screenH = _capi.Render.FrameHeight;
 
-            var (anchorX, anchorY) = AnchorScreenPoint(anchorName, screenW, screenH);
-            var (refX, refY)       = HudReferencePoint(anchorName, hudW, hudH);
-            absX = anchorX + offsetX - refX;
-            absY = anchorY + offsetY - refY;
+            (absX, absY) = TopLeft(anchorName, offsetX, offsetY, hudW, hudH, screenW, screenH);
             return true;
         }
         catch (Exception ex)
@@ -335,6 +309,138 @@ internal sealed class ShelfBridge
                 _capi.Logger.Warning(
                     "[HudShelfEssentials] TryComputeAbsoluteTarget failed: {0}", ex.Message);
             }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Read a handle's current anchor name and offsets without allocating.
+    /// </summary>
+    public bool TryReadPosition(object? handle, out string? anchorName, out double offsetX, out double offsetY)
+    {
+        anchorName = null;
+        offsetX = offsetY = 0;
+        if (handle == null || !IsAvailable) return false;
+
+        // Prefer the public interface so the compiled accessor never
+        // touches HudShelf's internal RegisteredHud type.
+        if (_readPosition == null &&
+            !BuildPositionReader(FindType("HudShelf.IRegisteredHud") ?? handle.GetType()))
+        {
+            return false;
+        }
+
+        var (anchor, x, y) = _readPosition!(handle);
+        anchorName = anchor >= 0 && anchor < _anchorNames!.Length ? _anchorNames[anchor] : null;
+        offsetX = x;
+        offsetY = y;
+        return true;
+    }
+
+    /// <summary>
+    /// Screen top-left of a HUD of size (<paramref name="hudW"/>, <paramref name="hudH"/>)
+    /// at the given anchor and offsets. Mirrors <c>HudShelf.Bounds.SnapMath.TopLeft</c>.
+    /// </summary>
+    public static (double X, double Y) TopLeft(
+        string? anchorName, double offsetX, double offsetY,
+        double hudW, double hudH, double screenW, double screenH)
+    {
+        var (anchorX, anchorY) = AnchorScreenPoint(anchorName, screenW, screenH);
+        var (refX, refY)       = HudReferencePoint(anchorName, hudW, hudH);
+        return (anchorX + offsetX - refX, anchorY + offsetY - refY);
+    }
+
+    /// <summary>
+    /// Move a registered HUD by a screen-pixel delta through HudShelf
+    /// (clamped, persisted, delivered to its OnPositionChanged). False if
+    /// the installed HudShelf predates <c>IRegisteredHud.MoveBy</c> (0.3.3).
+    /// </summary>
+    public bool TryMoveBy(object? handle, double dx, double dy)
+    {
+        if (handle == null || !IsAvailable) return false;
+
+        if (!_moveByResolved)
+        {
+            _moveByResolved = true;
+            try
+            {
+                var iface = FindType("HudShelf.IRegisteredHud");
+                var method = iface?.GetMethod("MoveBy", new[] { typeof(double), typeof(double) });
+                if (iface != null && method != null)
+                {
+                    var h  = Expression.Parameter(typeof(object), "h");
+                    var x  = Expression.Parameter(typeof(double), "dx");
+                    var y  = Expression.Parameter(typeof(double), "dy");
+                    var call = Expression.Call(Expression.Convert(h, iface), method, x, y);
+                    _moveBy = Expression.Lambda<Action<object, double, double>>(call, h, x, y).Compile();
+                }
+                else
+                {
+                    _capi.Logger.Notification(
+                        "[HudShelfEssentials] Installed HudShelf has no IRegisteredHud.MoveBy (needs 0.3.3+); " +
+                        "docked HUDs won't follow.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _capi.Logger.Warning("[HudShelfEssentials] Could not bind IRegisteredHud.MoveBy: {0}", ex.Message);
+            }
+        }
+
+        if (_moveBy == null) return false;
+        _moveBy(handle, dx, dy);
+        return true;
+    }
+
+    /// <summary>
+    /// Compile <c>h =&gt; ((int)h.CurrentPosition.Anchor, .OffsetX, .OffsetY)</c>
+    /// for the handle type, and map anchor values to names once.
+    /// </summary>
+    private bool BuildPositionReader(Type handleType)
+    {
+        if (_readerBuildFailed) return false;
+
+        try
+        {
+            var posProp = handleType.GetProperty("CurrentPosition")
+                          ?? throw new MissingMemberException(handleType.FullName, "CurrentPosition");
+            var posType = posProp.PropertyType;
+            var anchorProp = posType.GetProperty("Anchor")
+                             ?? throw new MissingMemberException(posType.FullName, "Anchor");
+            var offXProp = posType.GetProperty("OffsetX")
+                           ?? throw new MissingMemberException(posType.FullName, "OffsetX");
+            var offYProp = posType.GetProperty("OffsetY")
+                           ?? throw new MissingMemberException(posType.FullName, "OffsetY");
+
+            var h   = Expression.Parameter(typeof(object), "h");
+            var pos = Expression.Variable(posType, "pos");
+            var ctor = typeof(ValueTuple<int, double, double>)
+                .GetConstructor(new[] { typeof(int), typeof(double), typeof(double) })!;
+            var body = Expression.Block(
+                new[] { pos },
+                Expression.Assign(pos, Expression.Property(Expression.Convert(h, handleType), posProp)),
+                Expression.New(ctor,
+                    Expression.Convert(Expression.Property(pos, anchorProp), typeof(int)),
+                    Expression.Convert(Expression.Property(pos, offXProp), typeof(double)),
+                    Expression.Convert(Expression.Property(pos, offYProp), typeof(double))));
+
+            _readPosition = Expression
+                .Lambda<Func<object, (int, double, double)>>(body, h)
+                .Compile();
+
+            var anchorType = anchorProp.PropertyType;
+            var max = 0;
+            foreach (var v in Enum.GetValues(anchorType)) max = Math.Max(max, Convert.ToInt32(v));
+            _anchorNames = new string[max + 1];
+            foreach (var v in Enum.GetValues(anchorType)) _anchorNames[Convert.ToInt32(v)] = v.ToString()!;
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _readerBuildFailed = true;
+            _capi.Logger.Warning(
+                "[HudShelfEssentials] Could not build HudPosition reader; positions will not apply: {0}", ex.Message);
             return false;
         }
     }
